@@ -1,11 +1,12 @@
 // CapsLock Pro: 把当前前台窗口移动到其他屏幕 (Swift 版本)
 //
-// 用法: move-window-display [--background] [next|prev|1..9|fullscreen|resize]
+// 用法: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile]
 //   next  移动到下一个屏幕 (默认)
 //   prev  移动到上一个屏幕
 //   1..9  移动到指定序号的屏幕
 //   fullscreen  切换当前窗口的原生全屏状态
 //   resize  在屏幕 80% 和 50% 两档大小之间切换，并保持居中
+//   tile  平铺当前屏幕上的窗口，再执行一次恢复原位置和尺寸
 //
 // 编译: mkdir -p ~/OneDrive/bin && swiftc -O move-window-display.swift -o ~/OneDrive/bin/move-window-display
 // 权限: 系统设置 -> 隐私与安全性 -> 辅助功能, 允许 karabiner_grabber (或本程序)
@@ -254,7 +255,7 @@ func focusedWindow() -> AXUIElement? {
 }
 
 // AX objects are process-local. Match the owning PID and WindowServer ID across posix_spawn.
-struct WindowIdentity: Equatable {
+struct WindowIdentity: Codable, Hashable {
     let pid: pid_t
     let number: CGWindowID
 
@@ -419,6 +420,204 @@ func screenIndex(containing point: CGPoint, screens: [ScreenGeometry]) -> Int? {
     }
 }
 
+// MARK: - Window tiling
+
+func tileFrames(count: Int, in area: CGRect) -> [CGRect] {
+    guard count > 0 else { return [] }
+    guard count > 1 else { return [area] }
+
+    let splitX = area.minX + (area.width * (count == 3 ? 0.60 : 0.50)).rounded()
+    let splitY = area.minY + (area.height / 2).rounded()
+    let left = CGRect(x: area.minX, y: area.minY, width: splitX - area.minX, height: area.height)
+    let right = CGRect(x: splitX, y: area.minY, width: area.maxX - splitX, height: area.height)
+    let top = CGRect(x: area.minX, y: area.minY, width: area.width, height: splitY - area.minY)
+    let bottom = CGRect(x: area.minX, y: splitY, width: area.width, height: area.maxY - splitY)
+
+    switch count {
+    case 2: return [left, right]
+    case 3: return [left, right.intersection(top), right.intersection(bottom)]
+    default: return [left.intersection(top), right.intersection(top),
+                     left.intersection(bottom), right.intersection(bottom)]
+    }
+}
+
+struct TileWindow {
+    let element: AXUIElement
+    let identity: WindowIdentity
+    let launchedAt: Date
+    let frame: CGRect
+}
+
+struct TileRecord: Codable {
+    let identity: WindowIdentity
+    let launchedAt: Date
+    let original: CGRect
+    let tiled: CGRect
+
+    func matches(launchedAt: Date, frame: CGRect) -> Bool {
+        self.launchedAt == launchedAt && nearlyEqual(tiled.origin, frame.origin)
+            && nearlyEqual(tiled.size, frame.size)
+    }
+}
+
+struct TileSnapshot: Codable {
+    let workArea: CGRect
+    let windows: [TileRecord]
+}
+
+/// Use WindowServer's front-to-back order and look up only the matching AX windows.
+struct TileWindowList {
+    let order: [WindowIdentity]
+    private let focused: AXUIElement
+    private let focusedID: WindowIdentity
+    private var applications: [pid_t: [WindowIdentity: AXUIElement]] = [:]
+
+    init(focused: AXUIElement, identity: WindowIdentity) {
+        self.focused = focused
+        focusedID = identity
+        let onscreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                  kCGNullWindowID) as? [[String: Any]] ?? []
+        order = onscreen.compactMap { info in
+            guard info[kCGWindowLayer as String] as? Int == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = info[kCGWindowNumber as String] as? CGWindowID else { return nil }
+            return WindowIdentity(pid: pid, number: number)
+        }
+    }
+
+    mutating func window(_ identity: WindowIdentity, on screen: Int, screens: [ScreenGeometry]) -> TileWindow? {
+        guard order.contains(identity),
+              let app = NSRunningApplication(processIdentifier: identity.pid),
+              !app.isHidden, let launchedAt = app.launchDate else { return nil }
+
+        let element: AXUIElement
+        if identity == focusedID {
+            element = focused
+        } else {
+            if applications[identity.pid] == nil {
+                let application = AXUIElementCreateApplication(identity.pid)
+                AXUIElementSetMessagingTimeout(application, 0.3)
+                let values = copyAttribute(application, kAXWindowsAttribute as String) as? [AnyObject] ?? []
+                var windows: [WindowIdentity: AXUIElement] = [:]
+                for value in values {
+                    guard let window = elementValue(value),
+                          let windowID = WindowIdentity.capture(window) else { continue }
+                    windows[windowID] = window
+                }
+                applications[identity.pid] = windows
+            }
+            guard let window = applications[identity.pid]?[identity] else { return nil }
+            element = window
+        }
+
+        AXUIElementSetMessagingTimeout(element, 0.3)
+        guard stringValue(copyAttribute(element, kAXSubroleAttribute as String)) == kAXStandardWindowSubrole,
+              boolValue(copyAttribute(element, kAXMinimizedAttribute as String)) != true,
+              boolValue(copyAttribute(element, "AXFullScreen")) != true,
+              let frame = windowFrame(element),
+              screenIndex(containing: CGPoint(x: frame.midX, y: frame.midY), screens: screens) == screen,
+              isAttributeSettable(element, kAXPositionAttribute as String),
+              isAttributeSettable(element, kAXSizeAttribute as String) else { return nil }
+        return TileWindow(element: element, identity: identity, launchedAt: launchedAt, frame: frame)
+    }
+}
+
+func setTileFrame(_ window: AXUIElement, to target: CGRect, allowSmaller: Bool = false) -> CGRect? {
+    guard let current = windowFrame(window) else { return nil }
+    if nearlyEqual(current.origin, target.origin), nearlyEqual(current.size, target.size) { return current }
+
+    func acceptsSize(_ size: CGSize) -> Bool {
+        // Terminals may round down to a whole number of rows or columns.
+        let fits = size.width <= target.width + 2 && size.height <= target.height + 2
+            && size.width >= target.width - 24 && size.height >= target.height - 24
+        return nearlyEqual(size, target.size) || (allowSmaller && fits)
+    }
+
+    // Give the app room to resize before placing the window at the final origin.
+    let resizeOrigin = CGPoint(x: min(current.minX, target.minX), y: min(current.minY, target.minY))
+    if !nearlyEqual(target.size, current.size) {
+        if !nearlyEqual(resizeOrigin, current.origin) {
+            setPoint(window, kAXPositionAttribute as String, resizeOrigin)
+            _ = waitForPosition(window, expected: resizeOrigin)
+        }
+        guard setSize(window, kAXSizeAttribute as String, target.size) == .success,
+              let size = waitForSize(window, expected: target.size), acceptsSize(size) else { return nil }
+    }
+    guard setPoint(window, kAXPositionAttribute as String, target.origin) == .success,
+          waitForPosition(window, expected: target.origin, requireExpected: true) != nil,
+          let actual = windowFrame(window), nearlyEqual(actual.origin, target.origin),
+          acceptsSize(actual.size) else { return nil }
+    return actual
+}
+
+func toggleTiling(window: AXUIElement, screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool {
+    guard let identity = WindowIdentity.capture(window) else { return false }
+    var windows = TileWindowList(focused: window, identity: identity)
+    let area = screens[screen].visibleFrame
+
+    if let data = try? Data(contentsOf: state),
+       let snapshot = try? JSONDecoder().decode(TileSnapshot.self, from: data), snapshot.workArea == area {
+        var matched = false
+        var failed = false
+        var retry: [TileRecord] = []
+        for record in snapshot.windows {
+            guard let candidate = windows.window(record.identity, on: screen, screens: screens),
+                  record.launchedAt == candidate.launchedAt else { continue }
+            matched = true
+            guard record.matches(launchedAt: candidate.launchedAt, frame: candidate.frame) else { continue }
+            if setTileFrame(candidate.element, to: record.original) == nil {
+                failed = true
+                // Keep the retry only if we can put the window back in its tiled state.
+                if setTileFrame(candidate.element, to: record.tiled) != nil { retry.append(record) }
+                writeStderr("move-window-display: 无法恢复窗口 \(record.identity.number) 的原始位置和尺寸")
+            }
+        }
+        if matched {
+            if retry.isEmpty {
+                try FileManager.default.removeItem(at: state)
+            } else {
+                try JSONEncoder().encode(TileSnapshot(workArea: area, windows: retry)).write(to: state, options: .atomic)
+            }
+            return !failed
+        }
+    }
+
+    var candidates: [TileWindow] = []
+    if let first = windows.window(identity, on: screen, screens: screens) { candidates.append(first) }
+    for id in windows.order where id != identity {
+        if let candidate = windows.window(id, on: screen, screens: screens) { candidates.append(candidate) }
+        if candidates.count == 4 { break }
+    }
+    guard !candidates.isEmpty else { return false }
+
+    var changed: [TileWindow] = []
+    func rollback() {
+        for candidate in changed.reversed() {
+            if setTileFrame(candidate.element, to: candidate.frame) == nil {
+                writeStderr("move-window-display: 无法回滚窗口 \(candidate.identity.number) 的尺寸或位置")
+            }
+        }
+    }
+
+    var records: [TileRecord] = []
+    for (candidate, target) in zip(candidates, tileFrames(count: candidates.count, in: area)) {
+        changed.append(candidate)
+        guard let actual = setTileFrame(candidate.element, to: target, allowSmaller: true) else {
+            rollback()
+            return false
+        }
+        records.append(TileRecord(identity: candidate.identity, launchedAt: candidate.launchedAt,
+                                  original: candidate.frame, tiled: actual))
+    }
+    do {
+        try JSONEncoder().encode(TileSnapshot(workArea: area, windows: records)).write(to: state, options: .atomic)
+    } catch {
+        rollback()
+        throw error
+    }
+    return true
+}
+
 // MARK: - Arguments
 
 enum Destination {
@@ -431,9 +630,10 @@ enum Command {
     case move(Destination)
     case toggleFullScreen
     case toggleWindowSize
+    case toggleTiling
 }
 
-let usage = "Usage: move-window-display [--background] [next|prev|1..9|fullscreen|resize]"
+let usage = "Usage: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile]"
 var arguments = Array(CommandLine.arguments.dropFirst())
 let background = arguments.first == "--background"
 if background { arguments.removeFirst() }
@@ -466,6 +666,8 @@ case "fullscreen":
     command = .toggleFullScreen
 case "resize":
     command = .toggleWindowSize
+case "tile":
+    command = .toggleTiling
 case let value:
     guard let index = Int(value), (1...9).contains(index) else {
         writeStderr(usage)
@@ -505,12 +707,12 @@ if background {
     }
 }
 
+let cacheDirectory = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Caches/CapsLock-Pro", isDirectory: true)
 let operationLock: Int32
 do {
-    let directory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Caches/CapsLock-Pro", isDirectory: true)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    guard let descriptor = try acquireOperationLock(at: directory.appendingPathComponent("window.lock").path) else {
+    try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    guard let descriptor = try acquireOperationLock(at: cacheDirectory.appendingPathComponent("window.lock").path) else {
         dbg("another window operation is still running; ignoring request")
         exit(0)
     }
@@ -583,6 +785,20 @@ let initialCenter = CGPoint(
 )
 guard let currentIndex = screenIndex(containing: initialCenter, screens: screens) else { exit(0) }
 let initialFrame = CGRect(origin: initialPosition, size: initialSize)
+
+if case .toggleTiling = command {
+    guard let display = appKitScreens[currentIndex].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
+        as? CGDirectDisplayID else { exit(1) }
+    let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
+    do {
+        if try toggleTiling(window: window, screen: currentIndex, screens: screens, state: state) { exit(0) }
+        writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
+    } catch {
+        writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")
+    }
+    NSSound.beep()
+    exit(1)
+}
 
 if case .toggleWindowSize = command {
     let target = screens[currentIndex].visibleFrame

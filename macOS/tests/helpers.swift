@@ -40,6 +40,37 @@ case "geometry":
     assert(movedSize(CGSize(width: 2000, height: 1000), maximized: false, in: small) == CGSize(width: 1440, height: 720))
     assert(axRect(CGRect(x: 0, y: 1080, width: 1440, height: 900), primaryTop: 1080).minY == -900)
     print("geometry passed")
+case "tiling":
+    let area = CGRect(x: -1440, y: -105, width: 1365, height: 851)
+    precondition(tileFrames(count: 1, in: area) == [area])
+    let split = tileFrames(count: 2, in: area)
+    precondition(split[0].width == 683 && split[1].width == 682)
+    let mainAndSecondary = tileFrames(count: 3, in: area)
+    precondition(mainAndSecondary[0] == CGRect(x: -1440, y: -105, width: 819, height: 851))
+    precondition(mainAndSecondary[1] == CGRect(x: -621, y: -105, width: 546, height: 426))
+    precondition(mainAndSecondary[2] == CGRect(x: -621, y: 321, width: 546, height: 425))
+    let grid = tileFrames(count: 4, in: area)
+    precondition(grid[0].minX == area.minX && grid[0].minY == area.minY)
+    precondition(grid[3].maxX == area.maxX && grid[3].maxY == area.maxY)
+    for frames in [split, mainAndSecondary, grid] {
+        precondition(frames.reduce(.null) { $0.union($1) } == area)
+        for (index, frame) in frames.enumerated() {
+            precondition(!frames.prefix(index).contains { frame.intersects($0) })
+        }
+    }
+
+    let launchedAt = Date(timeIntervalSinceReferenceDate: 123.5)
+    let original = CGRect(x: -1320, y: 12, width: 900, height: 700)
+    let record = TileRecord(identity: WindowIdentity(pid: 123, number: 42), launchedAt: launchedAt,
+                            original: original, tiled: grid[0])
+    let data = try JSONEncoder().encode(TileSnapshot(workArea: area, windows: [record]))
+    let snapshot = try JSONDecoder().decode(TileSnapshot.self, from: data)
+    let restored = snapshot.windows[0]
+    precondition(snapshot.workArea == area && restored.identity == record.identity && restored.original == original)
+    precondition(restored.matches(launchedAt: launchedAt, frame: grid[0]))
+    precondition(!restored.matches(launchedAt: launchedAt, frame: grid[0].offsetBy(dx: 20, dy: 0)))
+    precondition(!restored.matches(launchedAt: launchedAt, frame: grid[0].insetBy(dx: 0, dy: 8)))
+    precondition(!restored.matches(launchedAt: launchedAt.addingTimeInterval(1), frame: grid[0]))
 case "lock":
     if let descriptor = try acquireOperationLock(at: testArguments[1]) {
         print("acquired")

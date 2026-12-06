@@ -65,6 +65,10 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "geometry"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tiling_layout_and_restore_snapshot(self):
+        result = self.run_command([self.harness, "tiling"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_arguments_and_shell_syntax(self):
         for args, expected in [(["--help"], 0), (["--background", "--help"], 0),
                                (["invalid"], 2), (["--background", "invalid"], 2), (["next", "extra"], 2)]:
@@ -77,8 +81,12 @@ class MacOSTests(unittest.TestCase):
         commands = [event["shell_command"] for rule in rules["rules"]
                     for manipulator in rule["manipulators"] for event in manipulator.get("to", [])
                     if "move-window-display" in event.get("shell_command", "")]
-        self.assertEqual(len(commands), 7)
+        self.assertEqual(len(commands), 8)
         self.assertTrue(all('" --background ' in command for command in commands))
+        tiling = next(m for rule in rules["rules"] for m in rule["manipulators"] if m["from"]["key_code"] == "g")
+        self.assertIn({"name": "caps_lock pressed", "type": "variable_if", "value": 1}, tiling["conditions"])
+        self.assertEqual(tiling["to"][0]["set_variable"], {"name": "capslock_pro.toggle_armed", "value": 0})
+        self.assertTrue(tiling["to"][-1]["shell_command"].endswith('" --background tile'))
 
     def test_custom_install_and_migration(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as directory:

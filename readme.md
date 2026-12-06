@@ -32,6 +32,21 @@ Karabiner-Elements，让它生成配置文件。源码没有变化时脚本会�
 Windows 和 macOS 均可按 `CapsLock + r`，将当前窗口居中，并在当前屏幕可用区域
 80% 和 50% 的宽高之间切换。
 
+## 窗口平铺
+
+Windows 和 macOS 均可按 `CapsLock + g`，整理当前窗口所在显示器的可用区域。当前窗口可调整时排在第一位，其余按从前到后的顺序选取，最多四个：
+
+| 窗口数 | 布局 |
+| --- | --- |
+| 1 | 铺满可用区域 |
+| 2 | 左右各一半 |
+| 3 | 第一个窗口占左侧 60%，其余两个在右侧上下平分 |
+| 4 个及以上 | 选前四个排成 2 × 2，第一个窗口在左上 |
+
+再按一次，会恢复仍在平铺位置的窗口。手动移动或缩放过的窗口保留你调整后的位置和尺寸。
+平铺会略过最小化、隐藏、全屏和不可调整的窗口，并避开任务栏或菜单栏与 Dock。
+如果某个窗口受应用的最小尺寸限制而放不进分区，本次平铺会撤回并提示。
+
 ## macOS 快捷键
 
 单独按下或长按 CapsLock 不再切换大写锁定，避免组合键未按完整时误开大写。
@@ -54,6 +69,7 @@ macOS 防误触：同一次按住 CapsLock 期间，使用过方向、行首行�
 | CapsLock + F1 / F2 | 外接显示器硬件亮度降低 / 提高 5 个百分点（Apple Silicon、DDC/CI） |
 | CapsLock + f | 切换当前窗口的原生全屏状态 |
 | CapsLock + r | 将当前窗口居中，并在屏幕 80% 和 50% 两档大小之间切换 |
+| CapsLock + g | 平铺当前显示器上的窗口，再按一次恢复 |
 | CapsLock + n | 把当前窗口移动到下一个屏幕 |
 | CapsLock + p | 把当前窗口移动到上一个屏幕 |
 | CapsLock + 1 / 2 / 3 | 把当前窗口移动到第 1 / 2 / 3 个屏幕 |
@@ -136,6 +152,9 @@ xcode-select --install
 # 将当前窗口居中，并在当前屏幕 80% 和 50% 两档大小之间切换
 ~/OneDrive/bin/move-window-display resize
 
+# 平铺当前屏幕上的窗口，再执行一次恢复
+~/OneDrive/bin/move-window-display tile
+
 # 查看帮助
 ~/OneDrive/bin/move-window-display --help
 ```
@@ -162,6 +181,7 @@ MWD_DEBUG=1 ~/OneDrive/bin/move-window-display next
 "$HOME/OneDrive/bin/move-window-display" --background next
 "$HOME/OneDrive/bin/move-window-display" --background prev
 "$HOME/OneDrive/bin/move-window-display" --background resize
+"$HOME/OneDrive/bin/move-window-display" --background tile
 "$HOME/OneDrive/bin/move-window-display" --background 1
 "$HOME/OneDrive/bin/move-window-display" --background 2
 "$HOME/OneDrive/bin/move-window-display" --background 3

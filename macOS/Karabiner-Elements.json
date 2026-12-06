@@ -444,6 +444,40 @@
             ]
         },
         {
+            "description": "CAPSLOCK + g to tile or restore windows on the current display (need Accessibility permission)",
+            "manipulators": [
+                {
+                    "conditions": [
+                        {
+                            "name": "caps_lock pressed",
+                            "type": "variable_if",
+                            "value": 1
+                        }
+                    ],
+                    "from": {
+                        "key_code": "g",
+                        "modifiers": {
+                            "optional": [
+                                "any"
+                            ]
+                        }
+                    },
+                    "to": [
+                        {
+                            "set_variable": {
+                                "name": "capslock_pro.toggle_armed",
+                                "value": 0
+                            }
+                        },
+                        {
+                            "shell_command": "\"$HOME/OneDrive/bin/move-window-display\" --background tile"
+                        }
+                    ],
+                    "type": "basic"
+                }
+            ]
+        },
+        {
             "description": "CAPSLOCK + n/p to move window to next/previous display, CAPSLOCK + 1/2/3 to move window to display 1/2/3 (need Accessibility permission)",
             "manipulators": [
                 {
