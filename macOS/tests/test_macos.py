@@ -69,6 +69,18 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "tiling"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tiling_reflows_when_a_window_rejects_its_slot(self):
+        result = self.run_command([self.harness, "tiling-fallback"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tiling_fits_four_windows_with_different_minimum_sizes(self):
+        result = self.run_command([self.harness, "tiling-adaptive"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tiling_detects_windows_that_cover_tiles(self):
+        result = self.run_command([self.harness, "tiling-obstruction"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_arguments_and_shell_syntax(self):
         for args, expected in [(["--help"], 0), (["--background", "--help"], 0),
                                (["invalid"], 2), (["--background", "invalid"], 2), (["next", "extra"], 2)]:

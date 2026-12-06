@@ -422,23 +422,164 @@ func screenIndex(containing point: CGPoint, screens: [ScreenGeometry]) -> Int? {
 
 // MARK: - Window tiling
 
-func tileFrames(count: Int, in area: CGRect) -> [CGRect] {
-    guard count > 0 else { return [] }
-    guard count > 1 else { return [area] }
+indirect enum TileDivision {
+    case window(Int)
+    case split(columns: Bool, share: CGFloat, first: TileDivision, second: TileDivision)
 
-    let splitX = area.minX + (area.width * (count == 3 ? 0.60 : 0.50)).rounded()
-    let splitY = area.minY + (area.height / 2).rounded()
-    let left = CGRect(x: area.minX, y: area.minY, width: splitX - area.minX, height: area.height)
-    let right = CGRect(x: splitX, y: area.minY, width: area.maxX - splitX, height: area.height)
-    let top = CGRect(x: area.minX, y: area.minY, width: area.width, height: splitY - area.minY)
-    let bottom = CGRect(x: area.minX, y: splitY, width: area.width, height: area.maxY - splitY)
-
-    switch count {
-    case 2: return [left, right]
-    case 3: return [left, right.intersection(top), right.intersection(bottom)]
-    default: return [left.intersection(top), right.intersection(top),
-                     left.intersection(bottom), right.intersection(bottom)]
+    static func preferred(for group: [Int]) -> Self {
+        func rows(_ top: Int, _ bottom: Int) -> Self {
+            .split(columns: false, share: 0.5, first: .window(top), second: .window(bottom))
+        }
+        switch group.count {
+        case 1: return .window(group[0])
+        case 2: return .split(columns: true, share: 0.5, first: .window(group[0]), second: .window(group[1]))
+        case 3: return .split(columns: true, share: 0.6, first: .window(group[0]), second: rows(group[1], group[2]))
+        default: return .split(columns: true, share: 0.5, first: rows(group[0], group[2]), second: rows(group[1], group[3]))
+        }
     }
+
+    /// Enumerate splits with the first window in the top or left branch. Swapping
+    /// the branches does not change the total size needed to fit their windows.
+    static func alternatives(for group: [Int]) -> [Self] {
+        guard group.count > 1 else { return [.window(group[0])] }
+        var divisions: [Self] = []
+        for mask in 1..<((1 << group.count) - 1) where mask & 1 != 0 {
+            let first = group.indices.filter { mask & (1 << $0) != 0 }.map { group[$0] }
+            let second = group.indices.filter { mask & (1 << $0) == 0 }.map { group[$0] }
+            for left in alternatives(for: first) {
+                for right in alternatives(for: second) {
+                    divisions.append(.split(columns: true, share: 0.5, first: left, second: right))
+                    divisions.append(.split(columns: false, share: 0.5, first: left, second: right))
+                }
+            }
+        }
+        return divisions
+    }
+
+    func minimumSize(_ limits: [CGSize]) -> CGSize {
+        switch self {
+        case .window(let index): return limits[index]
+        case let .split(columns, _, first, second):
+            let a = first.minimumSize(limits)
+            let b = second.minimumSize(limits)
+            if columns { return CGSize(width: a.width + b.width, height: max(a.height, b.height)) }
+            return CGSize(width: max(a.width, b.width), height: a.height + b.height)
+        }
+    }
+
+    func frames(in area: CGRect, limits: [CGSize]) -> [Int: CGRect] {
+        switch self {
+        case .window(let index): return [index: area]
+        case let .split(columns, share, first, second):
+            let a = first.minimumSize(limits)
+            let b = second.minimumSize(limits)
+            let length = columns ? area.width : area.height
+            let divider = clamp((length * share).rounded(), columns ? a.width : a.height,
+                                length - (columns ? b.width : b.height))
+            let (head, tail) = area.divided(atDistance: divider, from: columns ? .minXEdge : .minYEdge)
+            return first.frames(in: head, limits: limits).merging(second.frames(in: tail, limits: limits)) { frame, _ in frame }
+        }
+    }
+}
+
+func tileFrames(for group: [Int], in area: CGRect, limits: [CGSize]) -> [CGRect]? {
+    let preferred = TileDivision.preferred(for: group)
+    func fits(_ division: TileDivision) -> Bool {
+        let size = division.minimumSize(limits)
+        return size.width <= area.width && size.height <= area.height
+    }
+    if fits(preferred) {
+        let frames = preferred.frames(in: area, limits: limits)
+        return group.compactMap { frames[$0] }
+    }
+
+    var best: [CGRect]?
+    var bestShortestSide: CGFloat = 0
+    for division in TileDivision.alternatives(for: group) where fits(division) {
+        let frames = division.frames(in: area, limits: limits)
+        let ordered = group.compactMap { frames[$0] }
+        // Leave room for windows whose minimum dimensions are still unknown.
+        let shortestSide = ordered.map { min($0.width, $0.height) }.min() ?? 0
+        if shortestSide > bestShortestSide {
+            best = ordered
+            bestShortestSide = shortestSide
+        }
+    }
+    return best
+}
+
+/// Some apps round the requested size up to a row or column boundary.
+func correctedTileSize(_ actual: CGSize, target: CGSize) -> CGSize? {
+    func correctedLength(_ actual: CGFloat, _ target: CGFloat) -> CGFloat {
+        let excess = actual - target
+        guard excess > 2 && excess <= 24 else { return target }
+        return max(1, target - max(12, excess * 2))
+    }
+    let size = CGSize(width: correctedLength(actual.width, target.width),
+                      height: correctedLength(actual.height, target.height))
+    return size == target ? nil : size
+}
+
+enum TilePlacement {
+    case placed(CGRect)
+    case limited(CGSize)
+    case rejected
+}
+
+/// Try the most windows first. Learn size limits from an application's response
+/// before changing the window set, and keep the frontmost window in the layout.
+func applyTileLayout<Window>(_ windows: [Window], in area: CGRect,
+                             place: (Window, CGRect) -> TilePlacement,
+                             restore: (Window) -> Bool) -> [(Window, CGRect)]? {
+    guard !windows.isEmpty else { return nil }
+    let groups = (1..<(1 << windows.count)).filter { $0 & 1 != 0 }.map { mask in
+        windows.indices.filter { mask & (1 << $0) != 0 }
+    }.filter { $0.count <= 4 }.sorted {
+        $0.count == $1.count ? $0.lexicographicallyPrecedes($1) : $0.count > $1.count
+    }
+    var limits = windows.map { _ in CGSize(width: 1, height: 1) }
+    var rejected: Set<Int> = []
+    var touched: Set<Int> = []
+    func restoreRemoved(keeping: [Int]) -> Bool {
+        var restored = true
+        for index in windows.indices.reversed() where touched.contains(index) && !keeping.contains(index) {
+            if restore(windows[index]) { touched.remove(index) } else { restored = false }
+        }
+        return restored
+    }
+
+    for group in groups {
+        // Each unsuccessful attempt must either increase a measured minimum or
+        // rule out a window. Bound retries for apps whose constraints keep changing.
+        for _ in 0...(2 * group.count) {
+            guard rejected.isDisjoint(with: group),
+                  let frames = tileFrames(for: group, in: area, limits: limits) else { break }
+            guard restoreRemoved(keeping: group) else {
+                _ = restoreRemoved(keeping: [])
+                return nil
+            }
+            var placed: [(Window, CGRect)] = []
+            placement: for (index, target) in zip(group, frames) {
+                touched.insert(index)
+                switch place(windows[index], target) {
+                case .placed(let actual):
+                    placed.append((windows[index], actual))
+                case .limited(let size):
+                    let minimum = CGSize(width: size.width > target.width + 2 ? size.width.rounded(.up) : limits[index].width,
+                                         height: size.height > target.height + 2 ? size.height.rounded(.up) : limits[index].height)
+                    if minimum == limits[index] { rejected.insert(index) }
+                    limits[index] = minimum
+                    break placement
+                case .rejected:
+                    rejected.insert(index)
+                    break placement
+                }
+            }
+            if placed.count == group.count { return placed }
+        }
+    }
+    _ = restoreRemoved(keeping: [])
+    return nil
 }
 
 struct TileWindow {
@@ -465,6 +606,63 @@ struct TileSnapshot: Codable {
     let windows: [TileRecord]
 }
 
+struct OnscreenTileWindow {
+    let identity: WindowIdentity
+    let frame: CGRect
+
+    static func list() -> [Self] {
+        let onscreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                  kCGNullWindowID) as? [[String: Any]] ?? []
+        return onscreen.compactMap { info in
+            guard info[kCGWindowLayer as String] as? Int == 0,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = info[kCGWindowNumber as String] as? CGWindowID,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+            return Self(identity: WindowIdentity(pid: pid, number: number), frame: frame)
+        }
+    }
+}
+
+func obscuredTileWindows(_ tiles: Set<WindowIdentity>, in order: [OnscreenTileWindow]) -> [WindowIdentity] {
+    var covering: [CGRect] = []
+    var obscured: [WindowIdentity] = []
+    for window in order {
+        if !tiles.contains(window.identity) {
+            covering.append(window.frame)
+        } else if covering.contains(where: { cover in
+            let overlap = cover.intersection(window.frame)
+            return !overlap.isNull && overlap.width > 2 && overlap.height > 2
+        }) {
+            obscured.append(window.identity)
+        }
+    }
+    return obscured
+}
+
+/// Raise only covered tiles. Preserve the initially focused window and leave
+/// unrelated windows in place.
+func revealTiles(_ placed: [(TileWindow, CGRect)], focused: WindowIdentity) {
+    let windows = Dictionary(uniqueKeysWithValues: placed.map { ($0.0.identity, $0.0.element) })
+    let obstructed = obscuredTileWindows(Set(windows.keys), in: OnscreenTileWindow.list())
+    guard !obstructed.isEmpty, let original = windows[focused], let current = focusedWindow(),
+          WindowIdentity.capture(current) == focused else { return }
+    for identity in obstructed.reversed() {
+        guard let window = windows[identity] else { continue }
+        let result = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        if result != .success { dbg("raising tile \(identity.number) failed: \(result.rawValue)") }
+    }
+    if let current = focusedWindow(), let identity = WindowIdentity.capture(current),
+       identity != focused, obstructed.contains(identity) {
+        NSRunningApplication(processIdentifier: focused.pid)?.activate(options: [])
+        AXUIElementPerformAction(original, kAXRaiseAction as CFString)
+    }
+    let stillObstructed = obscuredTileWindows(Set(windows.keys), in: OnscreenTileWindow.list())
+    if !stillObstructed.isEmpty {
+        writeStderr("move-window-display: 平铺后仍有 \(stillObstructed.count) 个窗口被遮挡")
+    }
+}
+
 /// Use WindowServer's front-to-back order and look up only the matching AX windows.
 struct TileWindowList {
     let order: [WindowIdentity]
@@ -475,14 +673,7 @@ struct TileWindowList {
     init(focused: AXUIElement, identity: WindowIdentity) {
         self.focused = focused
         focusedID = identity
-        let onscreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                  kCGNullWindowID) as? [[String: Any]] ?? []
-        order = onscreen.compactMap { info in
-            guard info[kCGWindowLayer as String] as? Int == 0,
-                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
-                  let number = info[kCGWindowNumber as String] as? CGWindowID else { return nil }
-            return WindowIdentity(pid: pid, number: number)
-        }
+        order = OnscreenTileWindow.list().map(\.identity)
     }
 
     mutating func window(_ identity: WindowIdentity, on screen: Int, screens: [ScreenGeometry]) -> TileWindow? {
@@ -522,15 +713,14 @@ struct TileWindowList {
     }
 }
 
-func setTileFrame(_ window: AXUIElement, to target: CGRect, allowSmaller: Bool = false) -> CGRect? {
+func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
+                  limitedBy: (CGSize) -> Void = { _ in }) -> CGRect? {
     guard let current = windowFrame(window) else { return nil }
     if nearlyEqual(current.origin, target.origin), nearlyEqual(current.size, target.size) { return current }
 
     func acceptsSize(_ size: CGSize) -> Bool {
-        // Terminals may round down to a whole number of rows or columns.
-        let fits = size.width <= target.width + 2 && size.height <= target.height + 2
-            && size.width >= target.width - 24 && size.height >= target.height - 24
-        return nearlyEqual(size, target.size) || (allowSmaller && fits)
+        if fit { return size.width <= target.width + 2 && size.height <= target.height + 2 }
+        return nearlyEqual(size, target.size)
     }
 
     // Give the app room to resize before placing the window at the final origin.
@@ -540,14 +730,27 @@ func setTileFrame(_ window: AXUIElement, to target: CGRect, allowSmaller: Bool =
             setPoint(window, kAXPositionAttribute as String, resizeOrigin)
             _ = waitForPosition(window, expected: resizeOrigin)
         }
-        guard setSize(window, kAXSizeAttribute as String, target.size) == .success,
-              let size = waitForSize(window, expected: target.size), acceptsSize(size) else { return nil }
+        setSize(window, kAXSizeAttribute as String, target.size)
+        guard var size = waitForSize(window, expected: target.size) else { return nil }
+        if fit, !acceptsSize(size), let correction = correctedTileSize(size, target: target.size) {
+            setSize(window, kAXSizeAttribute as String, correction)
+            guard let corrected = waitForSize(window, expected: correction) else { return nil }
+            size = corrected
+        }
+        guard acceptsSize(size) else {
+            limitedBy(size)
+            dbg("tiling rejected size: requested \(target.size), got \(size)")
+            return nil
+        }
     }
-    guard setPoint(window, kAXPositionAttribute as String, target.origin) == .success,
-          waitForPosition(window, expected: target.origin, requireExpected: true) != nil,
-          let actual = windowFrame(window), nearlyEqual(actual.origin, target.origin),
-          acceptsSize(actual.size) else { return nil }
-    return actual
+    setPoint(window, kAXPositionAttribute as String, target.origin)
+    _ = waitForPosition(window, expected: target.origin, requireExpected: !fit)
+    guard let actual = windowFrame(window) else { return nil }
+    if fit && target.insetBy(dx: -2, dy: -2).contains(actual) { return actual }
+    if !fit && nearlyEqual(actual.origin, target.origin) && acceptsSize(actual.size) { return actual }
+    if fit && !acceptsSize(actual.size) { limitedBy(actual.size) }
+    dbg("tiling rejected frame: requested \(target), got \(actual)")
+    return nil
 }
 
 func toggleTiling(window: AXUIElement, screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool {
@@ -586,35 +789,42 @@ func toggleTiling(window: AXUIElement, screen: Int, screens: [ScreenGeometry], s
     if let first = windows.window(identity, on: screen, screens: screens) { candidates.append(first) }
     for id in windows.order where id != identity {
         if let candidate = windows.window(id, on: screen, screens: screens) { candidates.append(candidate) }
-        if candidates.count == 4 { break }
+        if candidates.count == 5 { break }
     }
     guard !candidates.isEmpty else { return false }
 
-    var changed: [TileWindow] = []
-    func rollback() {
-        for candidate in changed.reversed() {
-            if setTileFrame(candidate.element, to: candidate.frame) == nil {
-                writeStderr("move-window-display: 无法回滚窗口 \(candidate.identity.number) 的尺寸或位置")
-            }
-        }
-    }
-
-    var records: [TileRecord] = []
-    for (candidate, target) in zip(candidates, tileFrames(count: candidates.count, in: area)) {
-        changed.append(candidate)
-        guard let actual = setTileFrame(candidate.element, to: target, allowSmaller: true) else {
-            rollback()
+    func restore(_ candidate: TileWindow) -> Bool {
+        guard setTileFrame(candidate.element, to: candidate.frame) != nil else {
+            writeStderr("move-window-display: 无法回滚窗口 \(candidate.identity.number) 的尺寸或位置")
             return false
         }
-        records.append(TileRecord(identity: candidate.identity, launchedAt: candidate.launchedAt,
-                                  original: candidate.frame, tiled: actual))
+        return true
+    }
+
+    guard let placed = applyTileLayout(candidates, in: area, place: { candidate, target in
+        var minimum: CGSize?
+        if let actual = setTileFrame(candidate.element, to: target, fit: true, limitedBy: { minimum = $0 }) {
+            return .placed(actual)
+        }
+        if let minimum {
+            writeStderr("move-window-display: 窗口 \(candidate.identity.number) 在分区 \(target) 实际尺寸 \(minimum)，尝试调整布局")
+            return .limited(minimum)
+        }
+        writeStderr("move-window-display: 窗口 \(candidate.identity.number) 无法移到分区 \(target)")
+        return .rejected
+    }, restore: restore) else { return false }
+
+    let records = placed.map { candidate, actual in
+        TileRecord(identity: candidate.identity, launchedAt: candidate.launchedAt,
+                   original: candidate.frame, tiled: actual)
     }
     do {
         try JSONEncoder().encode(TileSnapshot(workArea: area, windows: records)).write(to: state, options: .atomic)
     } catch {
-        rollback()
+        for (candidate, _) in placed.reversed() { _ = restore(candidate) }
         throw error
     }
+    revealTiles(placed, focused: identity)
     return true
 }
 

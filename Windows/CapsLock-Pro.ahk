@@ -208,27 +208,44 @@ ToggleWindowTiling() {
         if !windows.Length
             return
 
-        frames := TilingFrames(windows.Length, area)
-        changed := []
-        for index, window in windows {
-            changed.Push(window)
-            window.tiled := PlaceTilingWindow(window, frames[index], dpiContext != 0)
-            if !window.tiled {
-                rolledBack := true
-                loop changed.Length {
-                    if !RestoreTilingWindow(changed[changed.Length - A_Index + 1])
-                        rolledBack := false
-                }
-                if !rolledBack
-                    throw Error("平铺失败，部分窗口无法恢复原位置或尺寸")
-                throw Error("窗口无法适应当前平铺布局")
-            }
-        }
-        sessions[monitor] := {area: area, windows: windows}
+        if ApplyTilingLayout(windows, area, dpiContext != 0)
+            sessions[monitor] := {area: area, windows: windows}
+        else
+            tip("当前窗口无法适应平铺布局", 2500)
     } finally {
         if dpiContext
             DllCall("SetThreadDpiAwarenessContext", "ptr", dpiContext, "ptr")
     }
+}
+
+ApplyTilingLayout(windows, area, physicalPixels) {
+    touched := Map()
+    while windows.Length {
+        frames := TilingFrames(windows.Length, area)
+        rejected := 0
+        for index, window in windows {
+            touched[window.hwnd] := window
+            window.tiled := PlaceTilingWindow(window, frames[index], physicalPixels)
+            if !window.tiled {
+                rejected := index
+                break
+            }
+        }
+        if !rejected
+            return true
+
+        ; 优先为第一个窗口腾出空间，其余窗口放不下时只撤回该窗口。
+        dropped := windows.RemoveAt(rejected == 1 ? windows.Length : rejected)
+        if touched.Has(dropped.hwnd) {
+            touched.Delete(dropped.hwnd)
+            if !RestoreTilingWindow(dropped) {
+                for hwnd, window in touched
+                    RestoreTilingWindow(window)
+                throw Error("平铺失败，部分窗口无法恢复原位置或尺寸")
+            }
+        }
+    }
+    return false
 }
 
 TilingFrames(count, area) {
@@ -329,7 +346,7 @@ PlaceTilingWindow(window, target, physicalPixels) {
     hwnd := window.hwnd
     if TilingWindowPID(hwnd) != window.pid
         return false
-    if window.placement {
+    if DllCall("IsZoomed", "ptr", hwnd) {
         DllCall("ShowWindow", "ptr", hwnd, "int", 4) ; SW_SHOWNOACTIVATE
         if DllCall("IsZoomed", "ptr", hwnd)
             return false
@@ -350,7 +367,10 @@ PlaceTilingWindow(window, target, physicalPixels) {
     if !SetTilingWindowFrame(hwnd, frame)
         return false
     actual := TilingWindowFrame(hwnd)
-    return TilingFramesMatch(actual, frame) ? actual : false
+    if actual && actual[1] >= frame[1] - 2 && actual[2] >= frame[2] - 2
+        && actual[3] <= frame[3] + 2 && actual[4] <= frame[4] + 2
+        return actual
+    return false
 }
 
 RestoreTilingWindow(window) {

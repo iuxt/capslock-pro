@@ -42,14 +42,15 @@ case "geometry":
     print("geometry passed")
 case "tiling":
     let area = CGRect(x: -1440, y: -105, width: 1365, height: 851)
-    precondition(tileFrames(count: 1, in: area) == [area])
-    let split = tileFrames(count: 2, in: area)
+    let limits = Array(repeating: CGSize(width: 1, height: 1), count: 4)
+    precondition(tileFrames(for: [0], in: area, limits: limits) == [area])
+    let split = tileFrames(for: [0, 1], in: area, limits: limits)!
     precondition(split[0].width == 683 && split[1].width == 682)
-    let mainAndSecondary = tileFrames(count: 3, in: area)
+    let mainAndSecondary = tileFrames(for: [0, 1, 2], in: area, limits: limits)!
     precondition(mainAndSecondary[0] == CGRect(x: -1440, y: -105, width: 819, height: 851))
     precondition(mainAndSecondary[1] == CGRect(x: -621, y: -105, width: 546, height: 426))
     precondition(mainAndSecondary[2] == CGRect(x: -621, y: 321, width: 546, height: 425))
-    let grid = tileFrames(count: 4, in: area)
+    let grid = tileFrames(for: [0, 1, 2, 3], in: area, limits: limits)!
     precondition(grid[0].minX == area.minX && grid[0].minY == area.minY)
     precondition(grid[3].maxX == area.maxX && grid[3].maxY == area.maxY)
     for frames in [split, mainAndSecondary, grid] {
@@ -71,6 +72,93 @@ case "tiling":
     precondition(!restored.matches(launchedAt: launchedAt, frame: grid[0].offsetBy(dx: 20, dy: 0)))
     precondition(!restored.matches(launchedAt: launchedAt, frame: grid[0].insetBy(dx: 0, dy: 8)))
     precondition(!restored.matches(launchedAt: launchedAt.addingTimeInterval(1), frame: grid[0]))
+case "tiling-fallback":
+    let area = CGRect(x: 0, y: 33, width: 1512, height: 859)
+    let split = tileFrames(for: [0, 1], in: area, limits: Array(repeating: .zero, count: 2))!
+    var restored: [String] = []
+    let secondaryRejects = applyTileLayout(["main", "limited", "other"], in: area, place: { window, frame in
+        window == "limited" ? .rejected : .placed(frame)
+    }, restore: { window in
+        restored.append(window)
+        return true
+    })
+    precondition(secondaryRejects?.map { $0.0 } == ["main", "other"])
+    precondition(secondaryRejects?.map { $0.1 } == split)
+    precondition(restored == ["limited"])
+
+    restored.removeAll()
+    let noneFit = applyTileLayout(["main"], in: area, place: { _, _ in .rejected }, restore: { window in
+        restored.append(window)
+        return true
+    })
+    precondition(noneFit == nil && restored == ["main"])
+
+    restored.removeAll()
+    let rollback = applyTileLayout(["main", "limited", "other"], in: area, place: { window, frame in
+        window == "limited" ? .rejected : .placed(frame)
+    }, restore: { window in
+        restored.append(window)
+        return window != "limited"
+    })
+    precondition(rollback == nil && Set(restored) == ["limited", "main"])
+
+    let target = CGSize(width: 756, height: 429)
+    precondition(correctedTileSize(CGSize(width: 759, height: 438), target: target)
+                 == CGSize(width: 744, height: 411))
+    precondition(correctedTileSize(CGSize(width: 756, height: 400), target: target) == nil)
+    precondition(correctedTileSize(CGSize(width: 900, height: 500), target: target) == nil)
+case "tiling-adaptive":
+    let area = CGRect(x: 0, y: 33, width: 1512, height: 859)
+    let windows = [0, 1, 2, 3, 4]
+    var limits = [CGSize(width: 705, height: 530), CGSize(width: 250, height: 160),
+                  CGSize(width: 800, height: 490), CGSize(width: 600, height: 240),
+                  CGSize(width: 320, height: 240)]
+    var restored: [Int] = []
+    var tried: Set<Int> = []
+    func arrange() -> [(Int, CGRect)] {
+        applyTileLayout(windows, in: area, place: { window, frame in
+            tried.insert(window)
+            let minimum = limits[window]
+            if frame.width < minimum.width || frame.height < minimum.height {
+                return .limited(CGSize(width: max(frame.width, minimum.width), height: max(frame.height, minimum.height)))
+            }
+            return .placed(frame)
+        }, restore: { window in
+            restored.append(window)
+            return true
+        })!
+    }
+    let four = arrange()
+    precondition(four.map { $0.0 } == [0, 1, 2, 3])
+    precondition(tried == [0, 1, 2, 3] && restored.isEmpty)
+    precondition(four.reduce(.null) { $0.union($1.1) } == area)
+    for (offset, placement) in four.enumerated() {
+        let (index, frame) = placement
+        precondition(area.contains(frame) && frame.width >= limits[index].width && frame.height >= limits[index].height)
+        precondition(!four.prefix(offset).contains { $0.1.intersects(frame) })
+    }
+
+    limits[3] = CGSize(width: 1600, height: 240)
+    restored.removeAll()
+    let replacement = arrange()
+    precondition(replacement.map { $0.0 } == [0, 1, 2, 4] && restored == [3])
+
+    limits[4] = CGSize(width: 1600, height: 240)
+    let three = arrange()
+    precondition(three.map { $0.0 } == [0, 1, 2])
+case "tiling-obstruction":
+    let near = WindowIdentity(pid: 123, number: 1)
+    let far = WindowIdentity(pid: 124, number: 2)
+    let blocker = WindowIdentity(pid: 125, number: 3)
+    let left = CGRect(x: 0, y: 33, width: 756, height: 858)
+    let right = left.offsetBy(dx: 756, dy: 0)
+    let leftTile = OnscreenTileWindow(identity: near, frame: left)
+    let rightTile = OnscreenTileWindow(identity: far, frame: right)
+    let covered = OnscreenTileWindow(identity: blocker, frame: left.union(right))
+    precondition(obscuredTileWindows([near, far], in: [leftTile, covered, rightTile]) == [far])
+    precondition(obscuredTileWindows([near, far], in: [leftTile, rightTile, covered]).isEmpty)
+    let otherDisplay = OnscreenTileWindow(identity: blocker, frame: right.offsetBy(dx: 756, dy: 0))
+    precondition(obscuredTileWindows([near, far], in: [otherDisplay, leftTile, rightTile]).isEmpty)
 case "lock":
     if let descriptor = try acquireOperationLock(at: testArguments[1]) {
         print("acquired")
