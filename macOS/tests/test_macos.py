@@ -69,6 +69,10 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "tiling"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tiling_uses_pointer_display_without_visible_focus(self):
+        result = self.run_command([self.harness, "tiling-display"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_tiling_reflows_when_a_window_rejects_its_slot(self):
         result = self.run_command([self.harness, "tiling-fallback"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -83,7 +87,8 @@ class MacOSTests(unittest.TestCase):
 
     def test_arguments_and_shell_syntax(self):
         for args, expected in [(["--help"], 0), (["--background", "--help"], 0),
-                               (["invalid"], 2), (["--background", "invalid"], 2), (["next", "extra"], 2)]:
+                               (["invalid"], 2), (["--background", "invalid"], 2), (["next", "extra"], 2),
+                               (["--display", "0", "tile"], 2), (["--display", "1", "next"], 2)]:
             result = self.run_command([self.binary, *args])
             self.assertEqual(result.returncode, expected, result.stderr)
         self.assertEqual(self.run_command(["bash", "-n", ROOT / "macOS/update.sh"]).returncode, 0)

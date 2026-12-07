@@ -221,13 +221,13 @@ func waitForBoolean(
     }
 }
 
-func preferredWindow(in application: AXUIElement) -> AXUIElement? {
+func preferredWindow(in application: AXUIElement, allowUnfocused: Bool) -> AXUIElement? {
     if let window = elementValue(copyAttribute(application, kAXFocusedWindowAttribute as String)) {
         return window
     }
 
     // 少数应用没有 AXFocusedWindow，优先找主窗口，然后回退到第一个有效窗口。
-    guard let values = copyAttribute(application, kAXWindowsAttribute as String) as? [AnyObject] else {
+    guard allowUnfocused, let values = copyAttribute(application, kAXWindowsAttribute as String) as? [AnyObject] else {
         return nil
     }
     var firstWindow: AXUIElement?
@@ -239,11 +239,11 @@ func preferredWindow(in application: AXUIElement) -> AXUIElement? {
     return firstWindow
 }
 
-func focusedWindow() -> AXUIElement? {
+func focusedWindow(allowUnfocused: Bool = true) -> AXUIElement? {
     let systemWide = AXUIElementCreateSystemWide()
     if let application = elementValue(
         copyAttribute(systemWide, kAXFocusedApplicationAttribute as String)
-    ), let window = preferredWindow(in: application) {
+    ), let window = preferredWindow(in: application, allowUnfocused: allowUnfocused) {
         return window
     }
 
@@ -251,7 +251,7 @@ func focusedWindow() -> AXUIElement? {
     // kAXErrorCannotComplete；使用 AppKit 查询前台应用作为回退。
     guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
     dbg("falling back to frontmost application pid=\(application.processIdentifier)")
-    return preferredWindow(in: AXUIElementCreateApplication(application.processIdentifier))
+    return preferredWindow(in: AXUIElementCreateApplication(application.processIdentifier), allowUnfocused: allowUnfocused)
 }
 
 // AX objects are process-local. Match the owning PID and WindowServer ID across posix_spawn.
@@ -353,6 +353,19 @@ func axRect(_ cocoaRect: CGRect, primaryTop: CGFloat) -> CGRect {
         width: cocoaRect.width,
         height: cocoaRect.height
     )
+}
+
+func screenGeometries(_ screens: [NSScreen]) -> [ScreenGeometry] {
+    guard let primary = screens.first else { return [] }
+    // AppKit 是左下原点，AX 是主屏幕左上原点。
+    return screens.map {
+        ScreenGeometry(frame: axRect($0.frame, primaryTop: primary.frame.maxY),
+                       visibleFrame: axRect($0.visibleFrame, primaryTop: primary.frame.maxY))
+    }
+}
+
+func displayID(_ screen: NSScreen) -> CGDirectDisplayID? {
+    (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
 }
 
 func clamp(_ value: CGFloat, _ lower: CGFloat, _ upper: CGFloat) -> CGFloat {
@@ -624,6 +637,28 @@ struct OnscreenTileWindow {
     }
 }
 
+func tilingScreenIndex(focused: WindowIdentity?, onscreen: [OnscreenTileWindow],
+                       pointer: CGPoint, screens: [ScreenGeometry]) -> Int? {
+    let frame = onscreen.first { $0.identity == focused }?.frame
+    let point = frame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? pointer
+    return screenIndex(containing: point, screens: screens)
+}
+
+func currentTilingScreen(focused: WindowIdentity?, onscreen: [OnscreenTileWindow],
+                         appKitScreens: [NSScreen], screens: [ScreenGeometry]) -> Int? {
+    guard let primary = appKitScreens.first else { return nil }
+    let cursor = NSEvent.mouseLocation
+    let pointer = CGPoint(x: cursor.x, y: primary.frame.maxY - cursor.y)
+    return tilingScreenIndex(focused: focused, onscreen: onscreen, pointer: pointer, screens: screens)
+}
+
+func focusedTileWindow() -> (element: AXUIElement, identity: WindowIdentity)? {
+    guard let element = focusedWindow(allowUnfocused: false), let identity = WindowIdentity.capture(element) else {
+        return nil
+    }
+    return (element, identity)
+}
+
 func obscuredTileWindows(_ tiles: Set<WindowIdentity>, in order: [OnscreenTileWindow]) -> [WindowIdentity] {
     var covering: [CGRect] = []
     var obscured: [WindowIdentity] = []
@@ -645,15 +680,13 @@ func obscuredTileWindows(_ tiles: Set<WindowIdentity>, in order: [OnscreenTileWi
 func revealTiles(_ placed: [(TileWindow, CGRect)], focused: WindowIdentity) {
     let windows = Dictionary(uniqueKeysWithValues: placed.map { ($0.0.identity, $0.0.element) })
     let obstructed = obscuredTileWindows(Set(windows.keys), in: OnscreenTileWindow.list())
-    guard !obstructed.isEmpty, let original = windows[focused], let current = focusedWindow(),
-          WindowIdentity.capture(current) == focused else { return }
+    guard !obstructed.isEmpty, let original = windows[focused], focusedTileWindow()?.identity == focused else { return }
     for identity in obstructed.reversed() {
         guard let window = windows[identity] else { continue }
         let result = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
         if result != .success { dbg("raising tile \(identity.number) failed: \(result.rawValue)") }
     }
-    if let current = focusedWindow(), let identity = WindowIdentity.capture(current),
-       identity != focused, obstructed.contains(identity) {
+    if let identity = focusedTileWindow()?.identity, identity != focused, obstructed.contains(identity) {
         NSRunningApplication(processIdentifier: focused.pid)?.activate(options: [])
         AXUIElementPerformAction(original, kAXRaiseAction as CFString)
     }
@@ -666,14 +699,12 @@ func revealTiles(_ placed: [(TileWindow, CGRect)], focused: WindowIdentity) {
 /// Use WindowServer's front-to-back order and look up only the matching AX windows.
 struct TileWindowList {
     let order: [WindowIdentity]
-    private let focused: AXUIElement
-    private let focusedID: WindowIdentity
+    let focused: (element: AXUIElement, identity: WindowIdentity)?
     private var applications: [pid_t: [WindowIdentity: AXUIElement]] = [:]
 
-    init(focused: AXUIElement, identity: WindowIdentity) {
+    init(onscreen: [OnscreenTileWindow], focused: (element: AXUIElement, identity: WindowIdentity)?) {
         self.focused = focused
-        focusedID = identity
-        order = OnscreenTileWindow.list().map(\.identity)
+        order = onscreen.map(\.identity)
     }
 
     mutating func window(_ identity: WindowIdentity, on screen: Int, screens: [ScreenGeometry]) -> TileWindow? {
@@ -682,8 +713,8 @@ struct TileWindowList {
               !app.isHidden, let launchedAt = app.launchDate else { return nil }
 
         let element: AXUIElement
-        if identity == focusedID {
-            element = focused
+        if let focused, identity == focused.identity {
+            element = focused.element
         } else {
             if applications[identity.pid] == nil {
                 let application = AXUIElementCreateApplication(identity.pid)
@@ -753,9 +784,9 @@ func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
     return nil
 }
 
-func toggleTiling(window: AXUIElement, screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool {
-    guard let identity = WindowIdentity.capture(window) else { return false }
-    var windows = TileWindowList(focused: window, identity: identity)
+func toggleTiling(windows: TileWindowList, screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool {
+    var windows = windows
+    let focused = windows.focused?.identity
     let area = screens[screen].visibleFrame
 
     if let data = try? Data(contentsOf: state),
@@ -786,8 +817,8 @@ func toggleTiling(window: AXUIElement, screen: Int, screens: [ScreenGeometry], s
     }
 
     var candidates: [TileWindow] = []
-    if let first = windows.window(identity, on: screen, screens: screens) { candidates.append(first) }
-    for id in windows.order where id != identity {
+    if let focused, let first = windows.window(focused, on: screen, screens: screens) { candidates.append(first) }
+    for id in windows.order where id != focused {
         if let candidate = windows.window(id, on: screen, screens: screens) { candidates.append(candidate) }
         if candidates.count == 5 { break }
     }
@@ -824,7 +855,7 @@ func toggleTiling(window: AXUIElement, screen: Int, screens: [ScreenGeometry], s
         for (candidate, _) in placed.reversed() { _ = restore(candidate) }
         throw error
     }
-    revealTiles(placed, focused: identity)
+    if let focused { revealTiles(placed, focused: focused) }
     return true
 }
 
@@ -849,11 +880,17 @@ let background = arguments.first == "--background"
 if background { arguments.removeFirst() }
 
 var expectedWindow: WindowIdentity?
+var expectedDisplay: CGDirectDisplayID?
 if !background && arguments.first == "--window" {
     guard arguments.count >= 3, let pid = pid_t(arguments[1]), pid > 0,
           let number = CGWindowID(arguments[2]), number != 0 else { writeStderr(usage); exit(2) }
     expectedWindow = WindowIdentity(pid: pid, number: number)
     arguments.removeFirst(3)
+} else if !background && arguments.first == "--display" {
+    guard arguments.count == 3, let display = CGDirectDisplayID(arguments[1]), display != 0,
+          arguments[2] == "tile" else { writeStderr(usage); exit(2) }
+    expectedDisplay = display
+    arguments.removeFirst(2)
 }
 
 if arguments.first == "-h" || arguments.first == "--help" {
@@ -897,9 +934,23 @@ guard AXIsProcessTrustedWithOptions(trustOptions) else {
 }
 
 if background {
-    guard let focused = focusedWindow(), let identity = WindowIdentity.capture(focused) else {
-        writeStderr("move-window-display: 无法识别快捷键触发时的窗口")
-        exit(1)
+    let targetArguments: [String]
+    if case .toggleTiling = command {
+        let appKitScreens = NSScreen.screens
+        let focused = focusedTileWindow()?.identity
+        guard let index = currentTilingScreen(focused: focused, onscreen: OnscreenTileWindow.list(),
+                                              appKitScreens: appKitScreens, screens: screenGeometries(appKitScreens)),
+              let display = displayID(appKitScreens[index]) else {
+            writeStderr("move-window-display: 无法识别快捷键触发时的显示器")
+            exit(1)
+        }
+        targetArguments = ["--display", String(display)]
+    } else {
+        guard let focused = focusedWindow(), let identity = WindowIdentity.capture(focused) else {
+            writeStderr("move-window-display: 无法识别快捷键触发时的窗口")
+            exit(1)
+        }
+        targetArguments = ["--window", String(identity.pid), String(identity.number)]
     }
     do {
         let logDirectory = FileManager.default.homeDirectoryForCurrentUser
@@ -907,7 +958,7 @@ if background {
         try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
         try launchInBackground(
             executable: URL(fileURLWithPath: CommandLine.arguments[0]).path,
-            arguments: ["--window", String(identity.pid), String(identity.number)] + arguments,
+            arguments: targetArguments + arguments,
             logPath: logDirectory.appendingPathComponent("window.log").path
         )
         exit(0)
@@ -929,6 +980,35 @@ do {
     operationLock = descriptor
 } catch {
     writeStderr("move-window-display: 无法锁定窗口操作：\(error)")
+    exit(1)
+}
+
+if case .toggleTiling = command {
+    let appKitScreens = NSScreen.screens
+    let screens = screenGeometries(appKitScreens)
+    let focused = focusedTileWindow()
+    let onscreen = OnscreenTileWindow.list()
+    let currentIndex: Int?
+    if let expectedDisplay {
+        // 后台进程沿用按键时选定的显示器，鼠标移动或焦点变化都不会使目标换屏。
+        currentIndex = appKitScreens.firstIndex { displayID($0) == expectedDisplay }
+    } else {
+        currentIndex = currentTilingScreen(focused: focused?.identity, onscreen: onscreen,
+                                           appKitScreens: appKitScreens, screens: screens)
+    }
+    guard let currentIndex, let display = displayID(appKitScreens[currentIndex]) else {
+        writeStderr("move-window-display: 找不到用于窗口平铺的显示器")
+        exit(1)
+    }
+    let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
+    let windows = TileWindowList(onscreen: onscreen, focused: focused)
+    do {
+        if try toggleTiling(windows: windows, screen: currentIndex, screens: screens, state: state) { exit(0) }
+        writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
+    } catch {
+        writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")
+    }
+    NSSound.beep()
     exit(1)
 }
 
@@ -969,17 +1049,8 @@ if case .toggleFullScreen = command {
     exit(0)
 }
 
-let appKitScreens = NSScreen.screens
-guard let primaryScreen = appKitScreens.first else { exit(0) }
-
-// AppKit 是左下原点，AX 是主屏幕左上原点。副屏在主屏上方时 AX y 可以为负数。
-let primaryTop = primaryScreen.frame.maxY
-let screens = appKitScreens.map {
-    ScreenGeometry(
-        frame: axRect($0.frame, primaryTop: primaryTop),
-        visibleFrame: axRect($0.visibleFrame, primaryTop: primaryTop)
-    )
-}
+let screens = screenGeometries(NSScreen.screens)
+guard !screens.isEmpty else { exit(0) }
 dbg("screens=\(screens.map(\.visibleFrame))")
 
 // 先在原始状态下确定当前和目标显示器。目标无效或未变化时，不触碰全屏状态。
@@ -995,20 +1066,6 @@ let initialCenter = CGPoint(
 )
 guard let currentIndex = screenIndex(containing: initialCenter, screens: screens) else { exit(0) }
 let initialFrame = CGRect(origin: initialPosition, size: initialSize)
-
-if case .toggleTiling = command {
-    guard let display = appKitScreens[currentIndex].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
-        as? CGDirectDisplayID else { exit(1) }
-    let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
-    do {
-        if try toggleTiling(window: window, screen: currentIndex, screens: screens, state: state) { exit(0) }
-        writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
-    } catch {
-        writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")
-    }
-    NSSound.beep()
-    exit(1)
-}
 
 if case .toggleWindowSize = command {
     let target = screens[currentIndex].visibleFrame
@@ -1077,7 +1134,7 @@ if case .toggleWindowSize = command {
 }
 
 guard case let .move(destination) = command else { exit(0) }
-guard appKitScreens.count >= 2 else {
+guard screens.count >= 2 else {
     dbg("less than two screens")
     exit(0)
 }

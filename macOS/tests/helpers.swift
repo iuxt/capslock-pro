@@ -40,6 +40,18 @@ case "geometry":
     assert(movedSize(CGSize(width: 2000, height: 1000), maximized: false, in: small) == CGSize(width: 1440, height: 720))
     assert(axRect(CGRect(x: 0, y: 1080, width: 1440, height: 900), primaryTop: 1080).minY == -900)
     print("geometry passed")
+case "tiling-display":
+    let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let above = CGRect(x: -320, y: -1080, width: 1920, height: 1080)
+    let screens = [main, above].map { ScreenGeometry(frame: $0, visibleFrame: $0) }
+    let window = WindowIdentity(pid: 123, number: 42)
+    let onscreen = [OnscreenTileWindow(identity: window, frame: main.insetBy(dx: 100, dy: 100))]
+    let pointer = CGPoint(x: -200, y: -400)
+
+    precondition(tilingScreenIndex(focused: window, onscreen: onscreen, pointer: pointer, screens: screens) == 0)
+    precondition(tilingScreenIndex(focused: nil, onscreen: onscreen, pointer: pointer, screens: screens) == 1)
+    precondition(tilingScreenIndex(focused: window, onscreen: [], pointer: pointer, screens: screens) == 1)
+    precondition(tilingScreenIndex(focused: nil, onscreen: onscreen, pointer: pointer, screens: []) == nil)
 case "tiling":
     let area = CGRect(x: -1440, y: -105, width: 1365, height: 851)
     let limits = Array(repeating: CGSize(width: 1, height: 1), count: 4)
