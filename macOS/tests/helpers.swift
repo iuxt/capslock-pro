@@ -84,6 +84,45 @@ case "tiling":
     precondition(!restored.matches(launchedAt: launchedAt, frame: grid[0].offsetBy(dx: 20, dy: 0)))
     precondition(!restored.matches(launchedAt: launchedAt, frame: grid[0].insetBy(dx: 0, dy: 8)))
     precondition(!restored.matches(launchedAt: launchedAt.addingTimeInterval(1), frame: grid[0]))
+case "tiling-restore":
+    let state = URL(fileURLWithPath: testArguments[1])
+    let area = CGRect(x: -1000, y: 25, width: 1000, height: 800)
+    let changedArea = CGRect(x: -940, y: 25, width: 940, height: 700)
+    let launchedAt = Date(timeIntervalSinceReferenceDate: 123)
+    let first = TileRecord(identity: WindowIdentity(pid: 123, number: 1), launchedAt: launchedAt,
+                           original: CGRect(x: -980, y: 75, width: 520, height: 760), tiled: area)
+    let second = TileRecord(identity: WindowIdentity(pid: 123, number: 2), launchedAt: launchedAt,
+                            original: area.insetBy(dx: 100, dy: 150), tiled: area)
+    let legacy = TileSnapshot(workArea: area, windows: [first])
+    precondition(try! TileSnapshot.load(from: state).isEmpty)
+    try JSONEncoder().encode(legacy).write(to: state)
+    var pending = try TileSnapshot.load(from: state)
+    precondition(pending.flatMap(\.windows).map(\.identity) == [first.identity])
+    let otherSpace = restoreTileSnapshots(&pending, in: area) { _, _ in .unavailable }
+    precondition(!otherSpace.matched && pending.count == 1)
+
+    pending.append(TileSnapshot(workArea: area, windows: [second]))
+    try JSONEncoder().encode(pending).write(to: state)
+    pending = try TileSnapshot.load(from: state)
+    let secondRestore = restoreTileSnapshots(&pending, in: area) { record, target in
+        guard record.identity == second.identity else { return .unavailable }
+        precondition(target == second.original)
+        return .restored
+    }
+    precondition(secondRestore.matched && !secondRestore.failed)
+    precondition(pending.flatMap(\.windows).map(\.identity) == [first.identity])
+
+    let failed = restoreTileSnapshots(&pending, in: changedArea) { _, target in
+        precondition(target == CGRect(x: -940, y: 25, width: 520, height: 700))
+        return .failed(retry: true)
+    }
+    precondition(failed.matched && failed.failed && pending.count == 1 && pending[0].workArea == area)
+    let firstRestore = restoreTileSnapshots(&pending, in: changedArea) { record, target in
+        precondition(record.identity == first.identity)
+        precondition(target == CGRect(x: -940, y: 25, width: 520, height: 700))
+        return .restored
+    }
+    precondition(firstRestore.matched && !firstRestore.failed && pending.isEmpty)
 case "tiling-fallback":
     let area = CGRect(x: 0, y: 33, width: 1512, height: 859)
     let split = tileFrames(for: [0, 1], in: area, limits: Array(repeating: .zero, count: 2))!
@@ -104,6 +143,17 @@ case "tiling-fallback":
         return true
     })
     precondition(noneFit == nil && restored == ["main"])
+
+    let differentSplit = applyTileLayout(["main", "other"], in: area, place: { window, frame in
+        window == "main" && frame.width < area.width ? .rejected : .placed(frame)
+    }, restore: { _ in true })
+    precondition(differentSplit?.map { $0.0 } == ["main", "other"])
+    precondition(differentSplit?.first?.1.width == area.width)
+
+    let onlyMain = applyTileLayout(["main", "other"], in: area, place: { window, frame in
+        window == "main" && frame != area ? .rejected : .placed(frame)
+    }, restore: { _ in true })
+    precondition(onlyMain?.map { $0.0 } == ["main"] && onlyMain?.first?.1 == area)
 
     restored.removeAll()
     let rollback = applyTileLayout(["main", "limited", "other"], in: area, place: { window, frame in

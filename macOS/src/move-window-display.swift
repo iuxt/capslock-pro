@@ -495,22 +495,23 @@ indirect enum TileDivision {
     }
 }
 
-func tileFrames(for group: [Int], in area: CGRect, limits: [CGSize]) -> [CGRect]? {
-    let preferred = TileDivision.preferred(for: group)
-    func fits(_ division: TileDivision) -> Bool {
+func tileFrames(for group: [Int], in area: CGRect, limits: [CGSize],
+                avoiding rejected: [Int: [CGRect]] = [:]) -> [CGRect]? {
+    func usableFrames(_ division: TileDivision) -> [CGRect]? {
         let size = division.minimumSize(limits)
-        return size.width <= area.width && size.height <= area.height
-    }
-    if fits(preferred) {
-        let frames = preferred.frames(in: area, limits: limits)
+        guard size.width <= area.width, size.height <= area.height else { return nil }
+        let frames = division.frames(in: area, limits: limits)
+        guard !group.contains(where: { index in
+            frames[index].map { rejected[index]?.contains($0) == true } ?? false
+        }) else { return nil }
         return group.compactMap { frames[$0] }
     }
+    if let preferred = usableFrames(TileDivision.preferred(for: group)) { return preferred }
 
     var best: [CGRect]?
     var bestShortestSide: CGFloat = 0
-    for division in TileDivision.alternatives(for: group) where fits(division) {
-        let frames = division.frames(in: area, limits: limits)
-        let ordered = group.compactMap { frames[$0] }
+    for division in TileDivision.alternatives(for: group) {
+        guard let ordered = usableFrames(division) else { continue }
         // Leave room for windows whose minimum dimensions are still unknown.
         let shortestSide = ordered.map { min($0.width, $0.height) }.min() ?? 0
         if shortestSide > bestShortestSide {
@@ -551,7 +552,7 @@ func applyTileLayout<Window>(_ windows: [Window], in area: CGRect,
         $0.count == $1.count ? $0.lexicographicallyPrecedes($1) : $0.count > $1.count
     }
     var limits = windows.map { _ in CGSize(width: 1, height: 1) }
-    var rejected: Set<Int> = []
+    var rejected: [Int: [CGRect]] = [:]
     var touched: Set<Int> = []
     func restoreRemoved(keeping: [Int]) -> Bool {
         var restored = true
@@ -562,11 +563,9 @@ func applyTileLayout<Window>(_ windows: [Window], in area: CGRect,
     }
 
     for group in groups {
-        // Each unsuccessful attempt must either increase a measured minimum or
-        // rule out a window. Bound retries for apps whose constraints keep changing.
+        // Bound retries for apps whose constraints keep changing.
         for _ in 0...(2 * group.count) {
-            guard rejected.isDisjoint(with: group),
-                  let frames = tileFrames(for: group, in: area, limits: limits) else { break }
+            guard let frames = tileFrames(for: group, in: area, limits: limits, avoiding: rejected) else { break }
             guard restoreRemoved(keeping: group) else {
                 _ = restoreRemoved(keeping: [])
                 return nil
@@ -578,13 +577,14 @@ func applyTileLayout<Window>(_ windows: [Window], in area: CGRect,
                 case .placed(let actual):
                     placed.append((windows[index], actual))
                 case .limited(let size):
-                    let minimum = CGSize(width: size.width > target.width + 2 ? size.width.rounded(.up) : limits[index].width,
-                                         height: size.height > target.height + 2 ? size.height.rounded(.up) : limits[index].height)
-                    if minimum == limits[index] { rejected.insert(index) }
-                    limits[index] = minimum
+                    limits[index] = CGSize(
+                        width: size.width > target.width + 2 ? max(limits[index].width, size.width.rounded(.up)) : limits[index].width,
+                        height: size.height > target.height + 2 ? max(limits[index].height, size.height.rounded(.up)) : limits[index].height
+                    )
+                    rejected[index, default: []].append(target)
                     break placement
                 case .rejected:
-                    rejected.insert(index)
+                    rejected[index, default: []].append(target)
                     break placement
                 }
             }
@@ -617,6 +617,62 @@ struct TileRecord: Codable {
 struct TileSnapshot: Codable {
     let workArea: CGRect
     let windows: [TileRecord]
+
+    static func load(from url: URL) throws -> [Self] {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        }
+        let decoder = JSONDecoder()
+        if let snapshots = try? decoder.decode([Self].self, from: data) { return snapshots }
+        if let legacy = try? decoder.decode(Self.self, from: data) { return [legacy] }
+        return []
+    }
+}
+
+func tileRestorationFrame(_ original: CGRect, previousArea: CGRect, area: CGRect) -> CGRect {
+    guard previousArea != area else { return original }
+    let width = min(original.width, area.width)
+    let height = min(original.height, area.height)
+    return CGRect(x: clamp(original.minX, area.minX, area.maxX - width),
+                  y: clamp(original.minY, area.minY, area.maxY - height), width: width, height: height)
+}
+
+enum TileRestoreResult {
+    case unavailable
+    case obsolete
+    case skipped
+    case restored
+    case failed(retry: Bool)
+}
+
+/// Keep windows from other Spaces until that Space is visible again.
+func restoreTileSnapshots(_ snapshots: inout [TileSnapshot], in area: CGRect,
+                          restore: (TileRecord, CGRect) -> TileRestoreResult) -> (matched: Bool, failed: Bool) {
+    var matched = false
+    var failed = false
+    snapshots = snapshots.compactMap { snapshot in
+        let pending = snapshot.windows.filter { record in
+            let target = tileRestorationFrame(record.original, previousArea: snapshot.workArea, area: area)
+            switch restore(record, target) {
+            case .unavailable:
+                return true
+            case .obsolete:
+                return false
+            case .skipped, .restored:
+                matched = true
+                return false
+            case .failed(let retry):
+                matched = true
+                failed = true
+                return retry
+            }
+        }
+        return pending.isEmpty ? nil : TileSnapshot(workArea: snapshot.workArea, windows: pending)
+    }
+    return (matched, failed)
 }
 
 struct OnscreenTileWindow {
@@ -650,6 +706,44 @@ func currentTilingScreen(focused: WindowIdentity?, onscreen: [OnscreenTileWindow
     let cursor = NSEvent.mouseLocation
     let pointer = CGPoint(x: cursor.x, y: primary.frame.maxY - cursor.y)
     return tilingScreenIndex(focused: focused, onscreen: onscreen, pointer: pointer, screens: screens)
+}
+
+func showTilingBusy(on display: CGDirectDisplayID?, cache: URL) {
+    let screens = NSScreen.screens
+    guard let screen = screens.first(where: { displayID($0) == display })
+            ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? screens.first,
+          let id = displayID(screen),
+          let lock = try? acquireOperationLock(at: cache.appendingPathComponent("window-busy-\(id).lock").path) else { return }
+    defer { close(lock) }
+
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let label = NSTextField(labelWithString: "窗口操作进行中")
+    label.font = .systemFont(ofSize: 13, weight: .medium)
+    label.sizeToFit()
+    label.setFrameOrigin(NSPoint(x: 16, y: 10))
+    let view = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: label.frame.width + 32, height: label.frame.height + 20))
+    view.material = .hudWindow
+    view.state = .active
+    view.wantsLayer = true
+    view.layer?.cornerRadius = 10
+    view.layer?.masksToBounds = true
+    view.addSubview(label)
+
+    let panel = NSPanel(contentRect: view.frame, styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+    panel.contentView = view
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.level = .statusBar
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    panel.ignoresMouseEvents = true
+    panel.hidesOnDeactivate = false
+    panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX - view.frame.width / 2,
+                                 y: screen.visibleFrame.minY + 72))
+    panel.orderFrontRegardless()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.9))
+    panel.orderOut(nil)
 }
 
 func focusedTileWindow() -> (element: AXUIElement, identity: WindowIdentity)? {
@@ -788,32 +882,27 @@ func toggleTiling(windows: TileWindowList, screen: Int, screens: [ScreenGeometry
     var windows = windows
     let focused = windows.focused?.identity
     let area = screens[screen].visibleFrame
+    var snapshots = try TileSnapshot.load(from: state)
 
-    if let data = try? Data(contentsOf: state),
-       let snapshot = try? JSONDecoder().decode(TileSnapshot.self, from: data), snapshot.workArea == area {
-        var matched = false
-        var failed = false
-        var retry: [TileRecord] = []
-        for record in snapshot.windows {
-            guard let candidate = windows.window(record.identity, on: screen, screens: screens),
-                  record.launchedAt == candidate.launchedAt else { continue }
-            matched = true
-            guard record.matches(launchedAt: candidate.launchedAt, frame: candidate.frame) else { continue }
-            if setTileFrame(candidate.element, to: record.original) == nil {
-                failed = true
-                // Keep the retry only if we can put the window back in its tiled state.
-                if setTileFrame(candidate.element, to: record.tiled) != nil { retry.append(record) }
-                writeStderr("move-window-display: 无法恢复窗口 \(record.identity.number) 的原始位置和尺寸")
-            }
+    let restoration = restoreTileSnapshots(&snapshots, in: area) { record, target in
+        guard let candidate = windows.window(record.identity, on: screen, screens: screens) else {
+            guard let app = NSRunningApplication(processIdentifier: record.identity.pid) else { return .obsolete }
+            if let launchedAt = app.launchDate, record.launchedAt != launchedAt { return .obsolete }
+            return .unavailable
         }
-        if matched {
-            if retry.isEmpty {
-                try FileManager.default.removeItem(at: state)
-            } else {
-                try JSONEncoder().encode(TileSnapshot(workArea: area, windows: retry)).write(to: state, options: .atomic)
-            }
-            return !failed
+        guard record.launchedAt == candidate.launchedAt else { return .obsolete }
+        guard record.matches(launchedAt: candidate.launchedAt, frame: candidate.frame) else { return .skipped }
+        if setTileFrame(candidate.element, to: target) != nil { return .restored }
+        writeStderr("move-window-display: 无法恢复窗口 \(record.identity.number) 的原始位置和尺寸")
+        return .failed(retry: setTileFrame(candidate.element, to: record.tiled) != nil)
+    }
+    if restoration.matched {
+        if snapshots.isEmpty {
+            try FileManager.default.removeItem(at: state)
+        } else {
+            try JSONEncoder().encode(snapshots).write(to: state, options: .atomic)
         }
+        return !restoration.failed
     }
 
     var candidates: [TileWindow] = []
@@ -850,7 +939,8 @@ func toggleTiling(windows: TileWindowList, screen: Int, screens: [ScreenGeometry
                    original: candidate.frame, tiled: actual)
     }
     do {
-        try JSONEncoder().encode(TileSnapshot(workArea: area, windows: records)).write(to: state, options: .atomic)
+        snapshots.append(TileSnapshot(workArea: area, windows: records))
+        try JSONEncoder().encode(snapshots).write(to: state, options: .atomic)
     } catch {
         for (candidate, _) in placed.reversed() { _ = restore(candidate) }
         throw error
@@ -975,6 +1065,7 @@ do {
     try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
     guard let descriptor = try acquireOperationLock(at: cacheDirectory.appendingPathComponent("window.lock").path) else {
         dbg("another window operation is still running; ignoring request")
+        if case .toggleTiling = command { showTilingBusy(on: expectedDisplay, cache: cacheDirectory) }
         exit(0)
     }
     operationLock = descriptor

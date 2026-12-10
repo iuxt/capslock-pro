@@ -69,6 +69,11 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "tiling"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tiling_preserves_other_spaces_and_restores_after_work_area_changes(self):
+        with tempfile.TemporaryDirectory(dir=self.directory) as directory:
+            result = self.run_command([self.harness, "tiling-restore", Path(directory) / "tiles.json"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_tiling_uses_pointer_display_without_visible_focus(self):
         result = self.run_command([self.harness, "tiling-display"])
         self.assertEqual(result.returncode, 0, result.stderr)

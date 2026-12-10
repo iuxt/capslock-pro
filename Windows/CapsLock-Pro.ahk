@@ -187,12 +187,11 @@ ToggleWindowTiling() {
 
         if sessions.Has(monitor) {
             session := sessions[monitor]
-            if TilingFramesMatch(session.area, area, 0) && RestoreTilingSession(session, monitor, bounds) {
-                if !session.windows.Length
-                    sessions.Delete(monitor)
+            restored := RestoreTilingSession(session, monitor, bounds, area)
+            if !session.windows.Length
+                sessions.Delete(monitor)
+            if restored
                 return
-            }
-            sessions.Delete(monitor)
         }
 
         windows := []
@@ -208,10 +207,16 @@ ToggleWindowTiling() {
         if !windows.Length
             return
 
-        if ApplyTilingLayout(windows, area, dpiContext != 0)
-            sessions[monitor] := {area: area, windows: windows}
-        else
+        if ApplyTilingLayout(windows, area, dpiContext != 0) {
+            if !sessions.Has(monitor)
+                sessions[monitor] := {windows: []}
+            for window in windows {
+                window.area := area
+                sessions[monitor].windows.Push(window)
+            }
+        } else {
             tip("当前窗口无法适应平铺布局", 2500)
+        }
     } finally {
         if dpiContext
             DllCall("SetThreadDpiAwarenessContext", "ptr", dpiContext, "ptr")
@@ -221,18 +226,26 @@ ToggleWindowTiling() {
 ApplyTilingLayout(windows, area, physicalPixels) {
     touched := Map()
     while windows.Length {
-        frames := TilingFrames(windows.Length, area)
-        rejected := 0
-        for index, window in windows {
-            touched[window.hwnd] := window
-            window.tiled := PlaceTilingWindow(window, frames[index], physicalPixels)
-            if !window.tiled {
-                rejected := index
+        rejected := 1
+        Loop 2 * windows.Length + 1 {
+            frames := TilingFrames(windows, area)
+            if !frames
                 break
+            rejected := 0
+            learned := false
+            for index, window in windows {
+                touched[window.hwnd] := window
+                window.tiled := PlaceTilingWindow(window, frames[index], physicalPixels, &learned)
+                if !window.tiled {
+                    rejected := index
+                    break
+                }
             }
+            if !rejected
+                return true
+            if !learned
+                break
         }
-        if !rejected
-            return true
 
         ; 优先为第一个窗口腾出空间，其余窗口放不下时只撤回该窗口。
         dropped := windows.RemoveAt(rejected == 1 ? windows.Length : rejected)
@@ -248,22 +261,52 @@ ApplyTilingLayout(windows, area, physicalPixels) {
     return false
 }
 
-TilingFrames(count, area) {
-    if count == 1
-        return [area]
+TilingFrames(windows, area) {
+    frames := TilingColumnFrames(windows, area)
+    if frames
+        return frames
 
+    ; 如果左右分布放不下，交换横纵方向再试一次。
+    transposed := []
+    for window in windows
+        transposed.Push({minWidth: window.minHeight, minHeight: window.minWidth})
+    frames := TilingColumnFrames(transposed, [area[2], area[1], area[4], area[3]])
+    if !frames
+        return false
+    for index, frame in frames
+        frames[index] := [frame[2], frame[1], frame[4], frame[3]]
+    return frames
+}
+
+TilingColumnFrames(windows, area) {
+    count := windows.Length
     left := area[1], top := area[2], right := area[3], bottom := area[4]
-    splitX := left + Round((right - left) * (count == 3 ? 0.60 : 0.50))
-    splitY := top + Round((bottom - top) / 2)
-    leftFrame := [left, top, splitX, bottom]
-    rightFrame := [splitX, top, right, bottom]
+    width := right - left, height := bottom - top
+    first := windows[1]
+    if count == 1
+        return first.minWidth <= width && first.minHeight <= height ? [area] : false
+
+    second := windows[2]
+    leftBottom := count == 4 ? windows[3] : {minWidth: 0, minHeight: 0}
+    rightBottom := count >= 3 ? windows[count] : {minWidth: 0, minHeight: 0}
+    leftWidth := Max(first.minWidth, leftBottom.minWidth)
+    rightWidth := Max(second.minWidth, rightBottom.minWidth)
+    if leftWidth + rightWidth > width || first.minHeight + leftBottom.minHeight > height
+        || second.minHeight + rightBottom.minHeight > height
+        return false
+
+    splitX := left + Min(Max(Round(width * (count == 3 ? 0.60 : 0.50)), leftWidth), width - rightWidth)
     if count == 2
-        return [leftFrame, rightFrame]
-    upperRight := [splitX, top, right, splitY]
-    lowerRight := [splitX, splitY, right, bottom]
+        return [[left, top, splitX, bottom], [splitX, top, right, bottom]]
+
+    rightSplit := top + Min(Max(Round(height / 2), second.minHeight), height - rightBottom.minHeight)
+    upperRight := [splitX, top, right, rightSplit]
+    lowerRight := [splitX, rightSplit, right, bottom]
     if count == 3
-        return [leftFrame, upperRight, lowerRight]
-    return [[left, top, splitX, splitY], upperRight, [left, splitY, splitX, bottom], lowerRight]
+        return [[left, top, splitX, bottom], upperRight, lowerRight]
+
+    leftSplit := top + Min(Max(Round(height / 2), first.minHeight), height - leftBottom.minHeight)
+    return [[left, top, splitX, leftSplit], upperRight, [left, leftSplit, splitX, bottom], lowerRight]
 }
 
 ReadTilingRect(buffer, offset := 0) {
@@ -328,7 +371,7 @@ ReadTilingWindow(hwnd, monitor, bounds) {
         if !DllCall("GetWindowPlacement", "ptr", hwnd, "ptr", placement)
             return false
     }
-    return {hwnd: hwnd, pid: pid, frame: frame, placement: placement}
+    return {hwnd: hwnd, pid: pid, frame: frame, placement: placement, minWidth: 1, minHeight: 1}
 }
 
 SetTilingWindowFrame(hwnd, frame) {
@@ -342,7 +385,7 @@ SetTilingWindowFrame(hwnd, frame) {
         "int", frame[3] - frame[1], "int", frame[4] - frame[2], "uint", 0x214)
 }
 
-PlaceTilingWindow(window, target, physicalPixels) {
+PlaceTilingWindow(window, target, physicalPixels, &learned) {
     hwnd := window.hwnd
     if TilingWindowPID(hwnd) != window.pid
         return false
@@ -367,19 +410,31 @@ PlaceTilingWindow(window, target, physicalPixels) {
     if !SetTilingWindowFrame(hwnd, frame)
         return false
     actual := TilingWindowFrame(hwnd)
-    if actual && actual[1] >= frame[1] - 2 && actual[2] >= frame[2] - 2
+    if !actual
+        return false
+    if actual[1] >= frame[1] - 2 && actual[2] >= frame[2] - 2
         && actual[3] <= frame[3] + 2 && actual[4] <= frame[4] + 2
         return actual
+
+    ; 比较外框尺寸，把窗口的最小尺寸换算成平铺分区尺寸。
+    extraWidth := (actual[3] - actual[1]) - (frame[3] - frame[1])
+    extraHeight := (actual[4] - actual[2]) - (frame[4] - frame[2])
+    minWidth := extraWidth > 2 ? Max(window.minWidth, target[3] - target[1] + extraWidth) : window.minWidth
+    minHeight := extraHeight > 2 ? Max(window.minHeight, target[4] - target[2] + extraHeight) : window.minHeight
+    learned := minWidth > window.minWidth || minHeight > window.minHeight
+    window.minWidth := minWidth
+    window.minHeight := minHeight
     return false
 }
 
-RestoreTilingWindow(window) {
+RestoreTilingWindow(window, frame := false) {
     hwnd := window.hwnd
     if TilingWindowPID(hwnd) != window.pid
         return false
     if !window.placement {
-        return SetTilingWindowFrame(hwnd, window.frame)
-            && TilingFramesMatch(TilingWindowFrame(hwnd), window.frame)
+        if !frame
+            frame := window.frame
+        return SetTilingWindowFrame(hwnd, frame) && TilingFramesMatch(TilingWindowFrame(hwnd), frame)
     }
 
     focused := DllCall("GetForegroundWindow", "ptr")
@@ -389,25 +444,42 @@ RestoreTilingWindow(window) {
     return restored && DllCall("IsZoomed", "ptr", hwnd)
 }
 
-RestoreTilingSession(session, monitor, bounds) {
+RestoreTilingFrame(frame, previousArea, area) {
+    if TilingFramesMatch(previousArea, area, 0)
+        return frame
+    width := Min(frame[3] - frame[1], area[3] - area[1])
+    height := Min(frame[4] - frame[2], area[4] - area[2])
+    left := Min(Max(frame[1], area[1]), area[3] - width)
+    top := Min(Max(frame[2], area[2]), area[4] - height)
+    return [left, top, left + width, top + height]
+}
+
+RestoreTilingSession(session, monitor, bounds, area) {
     matched := false
     failed := false
-    retry := []
+    pending := []
     for window in session.windows {
+        if TilingWindowPID(window.hwnd) != window.pid
+            continue
         current := ReadTilingWindow(window.hwnd, monitor, bounds)
-        if !current || current.pid != window.pid
+        if !current {
+            ; 保留其他虚拟桌面或暂时不可调整的窗口。
+            pending.Push(window)
+            continue
+        }
+        if current.pid != window.pid
             continue
         matched := true
         if current.placement || !TilingFramesMatch(current.frame, window.tiled)
             continue
-        if !RestoreTilingWindow(window) {
+        if !RestoreTilingWindow(window, RestoreTilingFrame(window.frame, window.area, area)) {
             failed := true
             if TilingWindowPID(window.hwnd) == window.pid && SetTilingWindowFrame(window.hwnd, window.tiled)
                 && TilingFramesMatch(TilingWindowFrame(window.hwnd), window.tiled)
-                retry.Push(window)
+                pending.Push(window)
         }
     }
-    session.windows := retry
+    session.windows := pending
     if failed
         tip("部分窗口无法恢复原位置或尺寸", 2500)
     return matched
