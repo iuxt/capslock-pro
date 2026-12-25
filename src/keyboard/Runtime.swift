@@ -1,0 +1,153 @@
+import AppKit
+import Carbon.HIToolbox
+
+func warn(_ message: String) {
+    FileHandle.standardError.write(Data("\(message)\n".utf8))
+}
+
+final class Runtime {
+    private var keyboard = Keyboard()
+    private var tap: CFMachPort?
+    private let bin: URL
+    private let work = DispatchQueue(label: "local.capslock-pro.native.actions")
+    private var running = false
+    private var failure: Error?
+    private var secure = IsSecureEventInputEnabled()
+    private var sleeping = false
+
+    init(bin: URL) { self.bin = bin }
+
+    func installTap() throws {
+        let mask = [CGEventType.keyDown, .keyUp, Stroke.mediaType].reduce(CGEventMask(0)) {
+            $0 | (CGEventMask(1) << $1.rawValue)
+        }
+        guard let port = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask, callback: { proxy, type, event, context in
+                let instance = Unmanaged<Runtime>.fromOpaque(context!).takeUnretainedValue()
+                return instance.filter(proxy, type, event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else {
+            throw Failure("无法安装键盘事件过滤器，请在系统设置的隐私与安全性中检查终端的系统控制和输入监控权限")
+        }
+        tap = port
+        let source = CFMachPortCreateRunLoopSource(nil, port, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+    }
+
+    func uninstallTap() {
+        if let tap { CFMachPortInvalidate(tap) }
+        tap = nil
+        reset()
+    }
+
+    private func reset() {
+        for action in keyboard.reset() {
+            arrowEvent(action, down: false, repeated: false, flags: [])?.post(tap: .cgSessionEventTap)
+        }
+    }
+
+    private func dispatch(_ action: Action) {
+        work.async { [bin] in
+            do {
+                if action == .toggle { try toggleCapsLock(); return }
+                guard let (program, argument) = action.command else { return }
+                let child = Process()
+                child.executableURL = bin.appendingPathComponent(program)
+                child.arguments = ["--background", argument]
+                child.standardInput = FileHandle.nullDevice
+                try child.run()
+                child.waitUntilExit()
+                if child.terminationStatus != 0 { warn("\(program) \(argument) 执行失败") }
+            } catch { warn("\(error)") }
+        }
+    }
+
+    private func filter(_ proxy: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            reset()
+            if type == .tapDisabledByTimeout, let tap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            } else { stop(Failure("系统停用了事件过滤器")) }
+            return nil
+        }
+        guard running, !sleeping, let stroke = Stroke.decode(type, event) else {
+            return .passUnretained(event)
+        }
+        switch keyboard.handle(stroke) {
+        case .pass: return .passUnretained(event)
+        case .consume: return nil
+        case .perform(let action):
+            switch action {
+            case .arrow:
+                guard let replacement = arrowEvent(action, down: stroke.down,
+                    repeated: stroke.repeated, flags: event.flags) else { return nil }
+                return .passRetained(replacement)
+            case .newLine:
+                for key in newLineEvents(flags: event.flags) { key.tapPostEvent(proxy) }
+            default: dispatch(action)
+            }
+            return nil
+        }
+    }
+
+    private func stop(_ error: Error? = nil) {
+        if let error { failure = error }
+        running = false
+        CFRunLoopStop(CFRunLoopGetMain())
+    }
+
+    func run(session: MappingSession, stopFile: URL) throws {
+        let signals = [SIGINT, SIGTERM, SIGHUP, SIGQUIT].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { [weak self] in self?.stop() }
+            source.resume()
+            return source
+        }
+        defer { for source in signals { source.cancel() } }
+        try installTap()
+        defer { uninstallTap() }
+        try session.apply(keyboards())
+        running = true
+        print("CapsLock Pro 正在运行。按 Ctrl+C 退出并恢复键位，或在另一终端运行 ./run.sh restore。")
+        if secure { warn("安全输入已开启，快捷键可能不可用") }
+        let center = NSWorkspace.shared.notificationCenter
+        let sleep = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sleeping = true
+            self?.reset()
+        }
+        let wake = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.reset()
+            self?.sleeping = false
+        }
+        let resign = center.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification,
+                                        object: nil, queue: .main) { [weak self] _ in self?.stop() }
+        defer { [sleep, wake, resign].forEach(center.removeObserver) }
+
+        var ticks = 0
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if FileManager.default.fileExists(atPath: stopFile.path) {
+                self.stop()
+                return
+            }
+            guard !self.sleeping else { return }
+            let secure = IsSecureEventInputEnabled()
+            if secure != self.secure {
+                self.reset()
+                self.secure = secure
+                print(secure ? "安全输入已开启，快捷键可能不可用" : "安全输入已关闭")
+            }
+            ticks += 1
+            if ticks % 8 == 0 {
+                do { try session.apply(keyboards()) }
+                catch { self.stop(error) }
+            }
+        }
+        defer { timer.invalidate() }
+        CFRunLoopRun()
+        if let failure { throw failure }
+    }
+}

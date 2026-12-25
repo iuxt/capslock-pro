@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""macOS 回归测试：仅操作临时文件和测试进程，不改变真实窗口或 Karabiner 配置。"""
+"""macOS 回归测试：仅操作临时文件和测试进程，不改变真实窗口或显示器亮度。"""
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -57,6 +56,10 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "window-handoff"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_picker_agent_reuses_port_and_drops_overlapping_requests(self):
+        result = self.run_command([self.harness, "picker-agent"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_fullscreen_rollback_uses_windowed_size(self):
         result = self.run_command([self.harness, "fullscreen-rollback"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -101,168 +104,7 @@ class MacOSTests(unittest.TestCase):
                                (["--display", "0", "tile-select"], 2), (["tile-select", "extra"], 2)]:
             result = self.run_command([self.binary, *args])
             self.assertEqual(result.returncode, expected, result.stderr)
-        self.assertEqual(self.run_command(["bash", "-n", ROOT / "update.sh"]).returncode, 0)
-
-    def test_importable_rules_use_background(self):
-        rules = json.loads((ROOT / "Karabiner-Elements.json").read_text())
-        commands = [event["shell_command"] for rule in rules["rules"]
-                    for manipulator in rule["manipulators"] for event in manipulator.get("to", [])
-                    if "move-window-display" in event.get("shell_command", "")]
-        self.assertEqual(len(commands), 8)
-        self.assertTrue(all('" --background ' in command for command in commands))
-        tiling, = [m for rule in rules["rules"] for m in rule["manipulators"] if m["from"]["key_code"] == "g"]
-        self.assertIn({"name": "caps_lock pressed", "type": "variable_if", "value": 1}, tiling["conditions"])
-        self.assertEqual(tiling["to"][0]["set_variable"], {"name": "capslock_pro.toggle_armed", "value": 0})
-        self.assertTrue(tiling["to"][-1]["shell_command"].endswith('" --background tile-select'))
-
-    def test_custom_install_and_migration(self):
-        with tempfile.TemporaryDirectory(dir=self.directory) as directory:
-            directory = Path(directory)
-            # 同时覆盖相对路径、空格、单引号和 shell 展开字符。
-            bin_dir = directory / "bin ' \" $(touch INJECTED) `touch INJECTED`"
-            bin_dir.mkdir()
-            binary = bin_dir / "move-window-display"
-            shutil.copy2(self.binary, binary)
-            shutil.copy2(self.brightness, bin_dir / "display-brightness")
-            config_path = directory / "karabiner.json"
-            source = json.loads((ROOT / "Karabiner-Elements.json").read_text())
-            old_rules = json.loads(json.dumps(source["rules"]))
-            old_rules[0]["description"] = "CAPSLOCK + hjkl to arrow keys (Post CAPSLOCK if press CAPSLOCK alone)"
-            for rule in old_rules:
-                if any("display-brightness" in event.get("shell_command", "")
-                       for m in rule["manipulators"] for event in m.get("to", [])):
-                    rule["description"] = "CAPSLOCK + [ / ] to decrease / increase external display hardware brightness"
-                    for m in rule["manipulators"]:
-                        m["from"]["key_code"] = {"f1": "open_bracket", "f2": "close_bracket"}[m["from"]["key_code"]]
-            old_rules.append({
-                "description": "Command + g to choose windows to tile on the current display (need Accessibility permission)",
-                "manipulators": [{"from": {"key_code": "g", "modifiers": {"mandatory": ["command"]}}}]
-            })
-            custom = {"description": "Unrelated", "manipulators": []}
-            config = {"profiles": [
-                {"selected": True, "complex_modifications": {"rules": [custom] + old_rules}},
-                {"selected": False, "complex_modifications": {"rules": [custom]}}
-            ]}
-            config_path.write_text(json.dumps(config))
-            config_path.chmod(0o600)
-            # Inspect launchctl calls without registering a service or touching real monitors.
-            shim_dir = directory / "shims"
-            shim_dir.mkdir()
-            launchctl = shim_dir / "launchctl"
-            launchctl.write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$@" >> "$CAPSLOCK_TEST_LAUNCHCTL"\n'
-                'case "$1" in\n'
-                '  print) test -f "$HOME/service-loaded" ;;\n'
-                '  bootout) rm "$HOME/service-loaded" ;;\n'
-                '  *) exit 1 ;;\nesac\n')
-            launchctl.chmod(0o755)
-            (directory / "service-loaded").touch()
-            label = "local.capslock-pro.brightness-restore"
-            agent_path = directory / "Launch Agents" / (label + ".plist")
-            agent_path.parent.mkdir()
-            agent_path.touch()
-            prefs = directory / "Library/Application Support/CapsLock-Pro/Brightness"
-            prefs.mkdir(parents=True)
-            saved = prefs / "01234567-89AB-CDEF-0123-456789ABCDEF.json"
-            saved.touch()
-            unrelated = prefs / "user.json"
-            unrelated.touch()
-            cache = directory / "Library/Caches/CapsLock-Pro"
-            cache.mkdir(parents=True)
-            (cache / "brightness-watcher.lock").touch()
-            (cache / "brightness-toast-42.json").touch()
-            env = dict(os.environ, HOME=str(directory), CAPSLOCK_PRO_BIN_DIR=bin_dir.name,
-                       CAPSLOCK_PRO_KARABINER_CONFIG=str(config_path),
-                       CAPSLOCK_PRO_KARABINER_ASSETS_DIR=str(directory / "assets"),
-                       CAPSLOCK_PRO_LAUNCH_AGENTS_DIR=str(directory / "Launch Agents"),
-                       CAPSLOCK_TEST_LAUNCHCTL=str(directory / "launchctl-calls"),
-                       PATH=str(shim_dir) + os.pathsep + os.environ["PATH"])
-            for iteration in range(2):
-                result = self.run_command([ROOT / "update.sh"], env=env, cwd=directory)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                if iteration == 0:
-                    backup = Path(str(config_path) + ".capslock-pro.backup")
-                    self.assertEqual(json.loads(backup.read_text()), config)
-                else:
-                    self.assertIn("配置已经是最新版本", result.stdout)
-            updated = json.loads(config_path.read_text())
-            installed = json.loads((directory / "assets/capslock-pro.json").read_text())
-            self.assertEqual(updated["profiles"][0]["complex_modifications"]["rules"], [custom] + installed["rules"])
-            self.assertEqual(updated["profiles"][1], config["profiles"][1])
-            self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
-            self.assertFalse(agent_path.exists())
-            self.assertFalse(saved.exists())
-            self.assertTrue(unrelated.is_file())
-            self.assertFalse((cache / "brightness-watcher.lock").exists())
-            self.assertTrue((cache / "brightness-toast-42.json").is_file())
-            service = f"gui/{os.getuid()}/{label}"
-            calls = (directory / "launchctl-calls").read_text().splitlines()
-            self.assertEqual(calls, ["print", service, "bootout", service, "print", service])
-            # 执行实际生成的 shell 文本，以确认路径转义和参数传递。
-            binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CAPSLOCK_TEST_ARGS"\n')
-            marker = directory / "arguments"
-            env["CAPSLOCK_TEST_ARGS"] = str(marker)
-            command = installed["rules"][-1]["manipulators"][0]["to"][-1]["shell_command"]
-            result = self.run_command(["/bin/sh", "-c", command], env=env, cwd=directory)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(marker.read_text().splitlines(), ["--background", "next"])
-            self.assertFalse((directory / "INJECTED").exists())
-
-            brightness_binary = bin_dir / "display-brightness"
-            brightness_binary.write_text(binary.read_text())
-            for key, direction in [("f1", "down"), ("f2", "up")]:
-                manipulator = next(m for rule in installed["rules"] for m in rule["manipulators"]
-                                   if m["from"]["key_code"] == key)
-                self.assertIn({"name": "caps_lock pressed", "type": "variable_if", "value": 1},
-                              manipulator["conditions"])
-                self.assertEqual(manipulator["to"][0]["set_variable"],
-                                 {"name": "capslock_pro.toggle_armed", "value": 0})
-                result = self.run_command(["/bin/sh", "-c", manipulator["to"][-1]["shell_command"]],
-                                          env=env, cwd=directory)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(marker.read_text().splitlines(), ["--background", direction])
-                self.assertFalse((directory / "INJECTED").exists())
-
-    def test_commented_profiles_keep_custom_rules_priority_assets_and_backup(self):
-        with tempfile.TemporaryDirectory(dir=self.directory) as directory:
-            d = Path(directory)
-            source = ROOT / "Karabiner-Elements.json"
-            rules = json.loads(source.read_text())["rules"]
-            config = d / "karabiner.json"
-            assets = d / "assets"
-            assets.mkdir()
-            foreign = b'{"title":"Custom shortcuts","rules":[]}\n'
-            (assets / "capslock-pro.json").write_bytes(foreign)
-            custom = '{"description":"URL https://example.org/*keep*/","manipulators":[]}'
-            old = json.dumps(dict(rules[4], manipulators=[], enabled=False))
-            active = ('{"name":"Active","complex_modifications":{"rules":['
-                      + json.dumps(rules[0]) + ', /* priority */ ' + custom + ', ' + old + ']}}')
-            inactive = '{"name":"Other", /* not selected */ "complex_modifications":{}}'
-            for profiles in ([active], [active, inactive]):
-                original = '// file comment\n{"profiles":[' + ','.join(profiles) + ']}'
-                config.write_text(original)
-                for iteration in range(2):
-                    result = self.run_command(["/usr/bin/python3", ROOT / "sync_rules.py", source,
-                                               assets, config, d])
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual((assets / "capslock-pro.json").read_bytes(), foreign)
-                    self.assertEqual(Path(str(config) + ".capslock-pro.backup").read_text(), original)
-                    output = config.read_text()
-                    self.assertIn("// file comment", output)
-                    self.assertIn("/* priority */ " + custom, output)
-                    if len(profiles) == 2:
-                        self.assertIn(inactive, output)
-                    self.assertLess(output.index(custom), output.index(rules[4]["description"]))
-                    parsed = json.loads(output.replace("// file comment", "").replace("/* priority */", "")
-                                        .replace("/* not selected */", ""))
-                    actual = parsed["profiles"][0]["complex_modifications"]["rules"]
-                    self.assertFalse(actual[2]["enabled"])
-                    self.assertEqual(len(actual), len(rules) + 1)
-                    if iteration:
-                        self.assertIn("配置已经是最新版本", result.stdout)
-                        self.assertEqual(output, first)
-                    first = output
-            self.assertEqual(sorted(p.name for p in assets.iterdir()), ["capslock-pro-2.json", "capslock-pro.json"])
+        self.assertEqual(self.run_command(["bash", "-n", ROOT / "run.sh"]).returncode, 0)
 
     def test_brightness_protocol_and_arguments(self):
         result = self.run_command([self.brightness_harness, "protocol"])

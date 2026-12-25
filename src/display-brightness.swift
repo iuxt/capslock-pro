@@ -1,6 +1,6 @@
 // Hardware brightness via DDC/CI, Apple Silicon only.
 // Transport selection adapted from waydabber/m1ddc (MIT), commit 04d9497.
-// See macOS/THIRD_PARTY_NOTICES.md. Uses private IOKit/CoreDisplay APIs.
+// See THIRD_PARTY_NOTICES.md. Uses private IOKit/CoreDisplay APIs.
 import AppKit
 import IOKit
 import Darwin
@@ -14,7 +14,7 @@ func writeStderr(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
-// Independent process group: subsequent Karabiner commands must not cancel DDC writes.
+// Give DDC workers their own process group so launcher termination cannot interrupt a write.
 func launchInBackground(executable: String, arguments: [String], logPath: String, workerFD: Int32? = nil) throws {
     var attributes: posix_spawnattr_t?
     var actions: posix_spawn_file_actions_t?
@@ -264,8 +264,8 @@ func selectExternalScreen(_ screens: [NSScreen], explicitID: UInt32?) throws -> 
 struct BrightnessToastState: Codable {
     let percentage: Int?
     let updatedAt: Double
-    let pending: Bool?
-    let failed: Bool?
+    let pending: Bool
+    let failed: Bool
 
     init(percentage: Int?, updatedAt: Double, pending: Bool = false, failed: Bool = false) {
         self.percentage = percentage
@@ -625,7 +625,7 @@ func runBrightnessToast(displayID: UInt32, cache: URL) throws {
         defer { close(gate) }
         let state = (try? Data(contentsOf: paths.state)).flatMap { try? JSONDecoder().decode(BrightnessToastState.self, from: $0) }
         let age = state.map { ProcessInfo.processInfo.systemUptime - $0.updatedAt } ?? .infinity
-        guard let state, shouldDisplayToast(age: age, pending: state.pending == true,
+        guard let state, shouldDisplayToast(age: age, pending: state.pending,
                                             operationIsRunning: brightnessOperationIsRunning(displayID: displayID, cache: cache)) else {
             finished = true
             panel.orderOut(nil)
@@ -641,7 +641,7 @@ func runBrightnessToast(displayID: UInt32, cache: URL) throws {
         }
         if lastUpdate != state.updatedAt {
             lastUpdate = state.updatedAt
-            view.update(percentage: state.percentage, pending: state.pending == true, failed: state.failed == true)
+            view.update(percentage: state.percentage, pending: state.pending, failed: state.failed)
             if !panel.isVisible { panel.orderFrontRegardless() }
         }
     }
@@ -653,6 +653,8 @@ func runBrightnessToast(displayID: UInt32, cache: URL) throws {
 }
 
 // MARK: - Arguments
+let cache = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Caches/CapsLock-Pro/Native", isDirectory: true)
 let usage = "Usage: display-brightness [--background] [list|get|up|down] [display-id]"
 var arguments = Array(CommandLine.arguments.dropFirst())
 let background = arguments.first == "--background"
@@ -660,16 +662,12 @@ if background { arguments.removeFirst() }
 if arguments == ["--help"] || arguments == ["-h"] { print(usage); exit(0) }
 if !background, arguments.count == 2, arguments[0] == "--toast", let id = UInt32(arguments[1]) {
     do {
-        let cache = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/CapsLock-Pro", isDirectory: true)
         try runBrightnessToast(displayID: id, cache: cache)
         exit(0)
     } catch { writeStderr("display-brightness: \(error)"); exit(1) }
 }
 if !background, arguments.count == 2, arguments[0] == "--apply", let id = UInt32(arguments[1]) {
     do {
-        let cache = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Caches/CapsLock-Pro", isDirectory: true)
         guard let lease = BrightnessWorkerLease(inherited: 3, path: BrightnessAdjustmentPaths(cache: cache, displayID: id).owner) else {
             throw BrightnessError("亮度后台进程缺少有效的锁")
         }
@@ -700,7 +698,6 @@ func run() throws {
     throw BrightnessError("目前仅支持 Apple Silicon Mac")
     #else
     let home = FileManager.default.homeDirectoryForCurrentUser
-    let cache = home.appendingPathComponent("Library/Caches/CapsLock-Pro", isDirectory: true)
     if ["up", "down"].contains(arguments[0]) {
         guard let id = shortcutDisplayID(explicitID: arguments.count == 2 ? UInt32(arguments[1]) : nil) else {
             throw BrightnessError("没有可调节的外接显示器，请检查显示器 ID 或鼠标位置")

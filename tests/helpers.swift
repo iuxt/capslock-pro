@@ -1,6 +1,27 @@
 // 由 test_macos.py 与生产源码的函数部分一起编译，无需辅助功能权限。
 let testArguments = Array(CommandLine.arguments.dropFirst())
+let pickerRequest = DispatchSemaphore(value: 0)
 switch testArguments[0] {
+case "picker-agent":
+    let name = "local.capslock-pro.test.\(UUID().uuidString)" as CFString
+    precondition(!notifyPicker(name))
+    let port = CFMessagePortCreateLocal(nil, name, { _, message, _, _ in
+        if message == 1 { pickerRequest.signal() }
+        return nil
+    }, nil, nil)!
+    CFMessagePortSetDispatchQueue(port, DispatchQueue(label: "test.picker"))
+    for _ in 0..<3 {
+        precondition(notifyPicker(name))
+        precondition(pickerRequest.wait(timeout: .now() + 1) == .success)
+    }
+    CFMessagePortInvalidate(port)
+    var calls = 0
+    for expected in 1...2 {
+        schedulePicker { calls += 1 }
+        schedulePicker { fatalError("Unexpected queued operation") }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        precondition(calls == expected)
+    }
 case "window-handoff":
     let original = WindowIdentity(pid: 123, number: 42)
     let otherWindow = WindowIdentity(pid: 123, number: 43)
@@ -127,9 +148,9 @@ case "tiling-restore":
                            original: CGRect(x: -980, y: 75, width: 520, height: 760), tiled: area)
     let second = TileRecord(identity: WindowIdentity(pid: 123, number: 2), launchedAt: launchedAt,
                             original: area.insetBy(dx: 100, dy: 150), tiled: area)
-    let legacy = TileSnapshot(workArea: area, windows: [first])
+    let snapshots = [TileSnapshot(workArea: area, windows: [first])]
     precondition(try! TileSnapshot.load(from: state).isEmpty)
-    try JSONEncoder().encode(legacy).write(to: state)
+    try JSONEncoder().encode(snapshots).write(to: state)
     var pending = try TileSnapshot.load(from: state)
     precondition(pending.flatMap(\.windows).map(\.identity) == [first.identity])
     let otherSpace = restoreTileSnapshots(&pending, in: area) { _, _ in .unavailable }

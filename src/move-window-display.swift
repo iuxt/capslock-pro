@@ -1,4 +1,4 @@
-// CapsLock Pro: 把当前前台窗口移动到其他屏幕 (Swift 版本)
+// CapsLock Pro: macOS 窗口管理
 //
 // 用法: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile|tile-select]
 //   next  移动到下一个屏幕 (默认)
@@ -8,9 +8,6 @@
 //   resize  在屏幕 80% 和 50% 两档大小之间切换，并保持居中
 //   tile  平铺当前屏幕上的窗口，再执行一次恢复原位置和尺寸
 //   tile-select  选择当前屏幕的窗口，按选择顺序平铺，再执行一次恢复
-//
-// 编译: mkdir -p ~/OneDrive/bin && swiftc -O move-window-display.swift -o ~/OneDrive/bin/move-window-display
-// 权限: 系统设置 -> 隐私与安全性 -> 辅助功能, 允许 karabiner_grabber (或本程序)
 
 import AppKit
 import SwiftUI
@@ -36,7 +33,7 @@ func dbg(_ message: String) {
 
 // MARK: - Process lifecycle
 
-/// 新建进程组并断开标准输入输出，避免后续 Karabiner shell_command 终止当前操作。
+/// 使用独立进程组，让窗口操作可以在启动进程退出后继续。
 func launchInBackground(executable: String, arguments: [String], logPath: String) throws {
     var attributes: posix_spawnattr_t?
     var actions: posix_spawn_file_actions_t?
@@ -249,8 +246,7 @@ func focusedWindow(allowUnfocused: Bool = true) -> AXUIElement? {
         return window
     }
 
-    // 从 Karabiner 的后台进程启动时，AXFocusedApplication 偶尔返回
-    // kAXErrorCannotComplete；使用 AppKit 查询前台应用作为回退。
+    // AXFocusedApplication 返回 kAXErrorCannotComplete 时，通过 AppKit 查询前台应用。
     guard let application = NSWorkspace.shared.frontmostApplication else { return nil }
     dbg("falling back to frontmost application pid=\(application.processIdentifier)")
     return preferredWindow(in: AXUIElementCreateApplication(application.processIdentifier), allowUnfocused: allowUnfocused)
@@ -548,9 +544,12 @@ func applyTileLayout<Window>(_ windows: [Window], in area: CGRect,
                              place: (Window, CGRect) -> TilePlacement,
                              restore: (Window) -> Bool) -> [(Window, CGRect)]? {
     guard !windows.isEmpty else { return nil }
-    let groups = (1..<(1 << windows.count)).filter { $0 & 1 != 0 }.map { mask in
-        windows.indices.filter { mask & (1 << $0) != 0 }
-    }.filter { $0.count <= 4 }.sorted {
+    var groups: [[Int]] = []
+    // Odd masks always include the frontmost window at index zero.
+    for mask in stride(from: 1, to: 1 << windows.count, by: 2) where mask.nonzeroBitCount <= 4 {
+        groups.append(windows.indices.filter { mask & (1 << $0) != 0 })
+    }
+    groups.sort {
         $0.count == $1.count ? $0.lexicographicallyPrecedes($1) : $0.count > $1.count
     }
     var limits = windows.map { _ in CGSize(width: 1, height: 1) }
@@ -628,10 +627,7 @@ struct TileSnapshot: Codable {
         } catch CocoaError.fileReadNoSuchFile {
             return []
         }
-        let decoder = JSONDecoder()
-        if let snapshots = try? decoder.decode([Self].self, from: data) { return snapshots }
-        if let legacy = try? decoder.decode(Self.self, from: data) { return [legacy] }
-        return []
+        return (try? JSONDecoder().decode([Self].self, from: data)) ?? []
     }
 }
 
@@ -756,8 +752,6 @@ func showTilingNotice(_ message: String, on display: CGDirectDisplayID?, cache: 
             ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? screens.first,
           let id = displayID(screen),
           let lock = try? acquireOperationLock(at: cache.appendingPathComponent("window-busy-\(id).lock").path) else { return }
-    defer { close(lock) }
-
     NSApplication.shared.setActivationPolicy(.accessory)
     let label = NSTextField(labelWithString: message)
     label.font = .systemFont(ofSize: 13, weight: .medium)
@@ -784,8 +778,17 @@ func showTilingNotice(_ message: String, on display: CGDirectDisplayID?, cache: 
     panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX - view.frame.width / 2,
                                  y: screen.visibleFrame.minY + 72))
     panel.orderFrontRegardless()
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: message.count > 12 ? 2 : 0.9))
-    panel.orderOut(nil)
+    let duration = message.count > 12 ? 2.0 : 0.9
+    if NSApp.isRunning {
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+            panel.orderOut(nil)
+            close(lock)
+        }
+    } else {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: duration))
+        panel.orderOut(nil)
+        close(lock)
+    }
 }
 
 func focusedTileWindow() -> (element: AXUIElement, identity: WindowIdentity)? {
@@ -999,6 +1002,21 @@ final class TilePickerPanel: NSPanel {
         super.resignKey()
         if NSApp.modalWindow === self { NSApp.stopModal(withCode: .cancel) }
     }
+
+    static let shared: TilePickerPanel = {
+        let size = NSSize(width: 500, height: 160)
+        let panel = TilePickerPanel(contentRect: NSRect(origin: .zero, size: size),
+                                    styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+                                    backing: .buffered, defer: false)
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.animationBehavior = .none
+        panel.contentView = NSHostingView(rootView: TilePickerView(choices: [], selection: TileSelection(count: 0)).ignoresSafeArea())
+        return panel
+    }()
 }
 
 func pickTiles(_ choices: [TileChoice], on screen: NSScreen) -> [Int]? {
@@ -1007,14 +1025,8 @@ func pickTiles(_ choices: [TileChoice], on screen: NSScreen) -> [Int]? {
     let selection = TileSelection(count: choices.count)
     let area = screen.visibleFrame
     let size = NSSize(width: min(500, area.width), height: min(110 + 50 * CGFloat(min(9, choices.count)), area.height))
-    let panel = TilePickerPanel(contentRect: NSRect(origin: .zero, size: size),
-                                styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
-                                backing: .buffered, defer: false)
-    panel.titleVisibility = .hidden
-    panel.titlebarAppearsTransparent = true
-    panel.level = .floating
-    panel.hidesOnDeactivate = false
-    panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    let panel = TilePickerPanel.shared
+    panel.setContentSize(size)
     panel.contentView = NSHostingView(rootView: TilePickerView(choices: choices, selection: selection).ignoresSafeArea())
     panel.setFrameOrigin(NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2))
     let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -1035,6 +1047,7 @@ func pickTiles(_ choices: [TileChoice], on screen: NSScreen) -> [Int]? {
     defer {
         if let monitor { NSEvent.removeMonitor(monitor) }
         panel.orderOut(nil)
+        panel.contentView = nil  // Release titles and icons until the next request.
     }
     panel.makeKeyAndOrderFront(nil)
     guard app.runModal(for: panel) == .OK, !selection.indices.isEmpty else { return nil }
@@ -1196,6 +1209,121 @@ func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
     return true
 }
 
+let cacheDirectory = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Caches/CapsLock-Pro/Native", isDirectory: true)
+
+func performTiling(select: Bool, expectedDisplay: CGDirectDisplayID?) -> Int32 {
+    let operationLock: Int32
+    do {
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        guard let lock = try acquireOperationLock(at: cacheDirectory.appendingPathComponent("window.lock").path) else {
+            showTilingNotice("窗口操作进行中", on: expectedDisplay, cache: cacheDirectory)
+            return 0
+        }
+        operationLock = lock
+    } catch {
+        writeStderr("move-window-display: 无法锁定窗口操作：\(error)")
+        return 1
+    }
+    var notice: (String, CGDirectDisplayID)?
+    defer {
+        close(operationLock)
+        if let (message, display) = notice { showTilingNotice(message, on: display, cache: cacheDirectory) }
+    }
+    let appKitScreens = NSScreen.screens
+    let screens = screenGeometries(appKitScreens)
+    let focused = select && expectedDisplay != nil ? nil : focusedTileWindow()
+    let onscreen = OnscreenTileWindow.list()
+    let currentIndex: Int?
+    if let expectedDisplay {
+        // 后台进程沿用按键时选定的显示器，鼠标移动或焦点变化都不会使目标换屏。
+        currentIndex = appKitScreens.firstIndex { displayID($0) == expectedDisplay }
+    } else {
+        currentIndex = currentTilingScreen(focused: focused?.identity, onscreen: onscreen,
+                                           appKitScreens: appKitScreens, screens: screens)
+    }
+    guard let currentIndex, let display = displayID(appKitScreens[currentIndex]) else {
+        writeStderr("move-window-display: 找不到用于窗口平铺的显示器")
+        return 1
+    }
+    let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
+    let visible = OnscreenTileWindow.onDisplay(currentIndex, from: onscreen, screens: screens)
+    let windows = TileWindowList(onscreen: visible, focused: focused)
+    do {
+        if try runTiling(windows: windows, screen: currentIndex, appKitScreens: appKitScreens,
+                         state: state, select: select) { return 0 }
+        writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
+    } catch let error as TilingError {
+        let message = error == .noWindows ? "当前屏幕没有可平铺的窗口，请退出全屏或切换桌面" : "部分窗口未能恢复原来的大小或位置"
+        if select { notice = (message, display) }
+        if error == .noWindows && select { return 0 }
+        writeStderr("move-window-display: \(message)")
+        return 1
+    } catch {
+        writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")
+    }
+    NSSound.beep()
+    return 1
+}
+
+// MARK: - Resident window picker
+
+// The only request is "toggle the picker". No window titles, IDs or coordinates
+// cross the port. Resolve the current Space and display each time.
+let pickerPortName = "local.capslock-pro.native.picker.\(getuid())" as CFString
+let pickerGate = DispatchSemaphore(value: 1)
+
+func notifyPicker(_ name: CFString) -> Bool {
+    guard let port = CFMessagePortCreateRemote(nil, name) else { return false }
+    return CFMessagePortSendRequest(port, 1, nil, 0.05, 0, nil, nil) == kCFMessagePortSuccess
+}
+
+func schedulePicker(_ action: @escaping () -> Void) {
+    // Discard repeated presses during a modal session or layout, never queue a restore.
+    guard pickerGate.wait(timeout: .now()) == .success else { return }
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) {
+        defer { pickerGate.signal() }
+        autoreleasepool(invoking: action)
+    }
+    CFRunLoopWakeUp(CFRunLoopGetMain())
+}
+
+func startPickerAgent(initialDisplay: CGDirectDisplayID) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    guard let port = CFMessagePortCreateLocal(nil, pickerPortName, { _, message, _, _ in
+        if message == 1 {
+            schedulePicker { _ = performTiling(select: true, expectedDisplay: nil) }
+        }
+        return nil
+    }, nil, nil) else {
+        if !notifyPicker(pickerPortName) {
+            _ = performTiling(select: true, expectedDisplay: initialDisplay)
+        }
+        return
+    }
+    let queue = DispatchQueue(label: "local.capslock-pro.requests", qos: .userInteractive)
+    CFMessagePortSetDispatchQueue(port, queue)
+    defer { CFMessagePortInvalidate(port) }
+
+    // Stop serving the old image after an upgrade. The next shortcut can start the new one.
+    let fd = open(CommandLine.arguments[0], O_EVTONLY)
+    var watcher: DispatchSourceFileSystemObject?
+    if fd >= 0 {
+        watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+            eventMask: [.rename, .delete, .revoke], queue: .main)
+        watcher?.setEventHandler { app.terminate(nil) }
+        watcher?.setCancelHandler { close(fd) }
+        watcher?.resume()
+    }
+    defer { watcher?.cancel() }
+
+    // Realize the SwiftUI hierarchy without ordering a window on screen.
+    _ = TilePickerPanel.shared.contentView?.fittingSize
+    schedulePicker { _ = performTiling(select: true, expectedDisplay: initialDisplay) }
+    app.run()
+}
+
 // MARK: - Arguments
 
 enum Destination {
@@ -1262,6 +1390,8 @@ case let value:
 
 // MARK: - Main
 
+if background && arguments == ["tile-select"] && notifyPicker(pickerPortName) { exit(0) }
+
 let trustOptions = [
     kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true
 ] as CFDictionary
@@ -1306,59 +1436,24 @@ if background {
     }
 }
 
-let cacheDirectory = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Caches/CapsLock-Pro", isDirectory: true)
+if case .tile(let select) = command {
+    if select, let expectedDisplay {
+        startPickerAgent(initialDisplay: expectedDisplay)
+        exit(0)
+    }
+    exit(performTiling(select: select, expectedDisplay: expectedDisplay))
+}
+
 let operationLock: Int32
 do {
     try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
     guard let descriptor = try acquireOperationLock(at: cacheDirectory.appendingPathComponent("window.lock").path) else {
         dbg("another window operation is still running; ignoring request")
-        if case .tile = command {
-            showTilingNotice("窗口操作进行中", on: expectedDisplay, cache: cacheDirectory)
-        }
         exit(0)
     }
     operationLock = descriptor
 } catch {
     writeStderr("move-window-display: 无法锁定窗口操作：\(error)")
-    exit(1)
-}
-
-if case .tile(let select) = command {
-    let appKitScreens = NSScreen.screens
-    let screens = screenGeometries(appKitScreens)
-    let focused = select && expectedDisplay != nil ? nil : focusedTileWindow()
-    let onscreen = OnscreenTileWindow.list()
-    let currentIndex: Int?
-    if let expectedDisplay {
-        // 后台进程沿用按键时选定的显示器，鼠标移动或焦点变化都不会使目标换屏。
-        currentIndex = appKitScreens.firstIndex { displayID($0) == expectedDisplay }
-    } else {
-        currentIndex = currentTilingScreen(focused: focused?.identity, onscreen: onscreen,
-                                           appKitScreens: appKitScreens, screens: screens)
-    }
-    guard let currentIndex, let display = displayID(appKitScreens[currentIndex]) else {
-        writeStderr("move-window-display: 找不到用于窗口平铺的显示器")
-        exit(1)
-    }
-    let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
-    let visible = OnscreenTileWindow.onDisplay(currentIndex, from: onscreen, screens: screens)
-    let windows = TileWindowList(onscreen: visible, focused: focused)
-    do {
-        if try runTiling(windows: windows, screen: currentIndex, appKitScreens: appKitScreens,
-                         state: state, select: select) { exit(0) }
-        writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
-    } catch let error as TilingError {
-        close(operationLock)
-        let message = error == .noWindows ? "当前屏幕没有可平铺的窗口，请退出全屏或切换桌面" : "部分窗口未能恢复原来的大小或位置"
-        if select { showTilingNotice(message, on: display, cache: cacheDirectory) }
-        if error == .noWindows && select { exit(0) }
-        writeStderr("move-window-display: \(message)")
-        exit(1)
-    } catch {
-        writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")
-    }
-    NSSound.beep()
     exit(1)
 }
 
