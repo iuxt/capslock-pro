@@ -9,14 +9,14 @@ macOS 参考 https://github.com/lianginx/capslock-yes
 
 macOS 导入， 浏览器打开：
 
-karabiner://karabiner/assets/complex_modifications/import?url=https://raw.githubusercontent.com/iuxt/capslock-pro/refs/heads/master/macOS/Karabiner-Elements.json
+karabiner://karabiner/assets/complex_modifications/import?url=https://raw.githubusercontent.com/iuxt/capslock-pro/refs/heads/master/Karabiner-Elements.json
 
 更新后需要重新导入一次（先在 Complex Modifications 里 Remove 旧的规则，再点上面的链接导入）。
 
 也可以在仓库目录运行更新脚本，一次完成 Swift 编译和当前 Karabiner profile 的规则更新：
 
 ```bash
-./macOS/update.sh
+./update.sh
 ```
 
 脚本按原位置更新已有规则，保留其他规则的优先级和配置注释；同名资源文件被占用时另选文件名。
@@ -24,9 +24,9 @@ karabiner://karabiner/assets/complex_modifications/import?url=https://raw.github
 `~/.config/karabiner/karabiner.json.capslock-pro.backup`。首次使用前请先启动一次
 Karabiner-Elements，让它生成配置文件。源码没有变化时脚本会保留现有可执行文件，避免
 反复覆盖导致 macOS 辅助功能授权失效；如需强制重新编译，可执行
-`./macOS/update.sh --force`。
+`./update.sh --force`。
 两个 Swift 可执行文件默认安装到 `~/OneDrive/bin/`，直接导入仓库中的 JSON 也使用此目录。
-如需安装到其他目录，可运行 `CAPSLOCK_PRO_BIN_DIR="$HOME/bin" ./macOS/update.sh`。
+如需安装到其他目录，可运行 `CAPSLOCK_PRO_BIN_DIR="$HOME/bin" ./update.sh`。
 脚本会将实际安装路径同步到当前 profile 和 Karabiner 规则资源。
 
 Windows 和 macOS 均可按 `CapsLock + r`，将当前窗口居中，并在当前屏幕可用区域
@@ -34,33 +34,32 @@ Windows 和 macOS 均可按 `CapsLock + r`，将当前窗口居中，并在当�
 
 ## 窗口平铺
 
-macOS 按 `⌘G` 可以从当前显示器的所有可平铺窗口里选 1 到 4 个。点击窗口或按左侧数字键（1–9）勾选，再按一次取消勾选。也可以用 `↑` / `↓` 移动，按空格勾选。右侧圆圈里的数字表示平铺顺序。
+macOS 按 `CapsLock + G` 可以从当前显示器的所有可平铺窗口里选 1 到 4 个。点击窗口或按左侧数字键（1–9）勾选，再按一次取消勾选。也可以用 `↑` / `↓` 移动，按空格勾选。右侧圆圈里的数字表示平铺顺序。
 
-按回车或点「平铺」立即排列选中的窗口，按 `Esc` 取消。再次按 `⌘G` 可以重新选择，未选中的窗口保持原位。`CapsLock + G` 可恢复平铺前的位置和尺寸。新规则会占用部分应用的「查找下一个」快捷键，可在 Karabiner 中单独禁用 `Command + g` 规则。
-
-Windows 和 macOS 均可按 `CapsLock + g`，整理当前窗口所在显示器的可用区域。当前窗口可调整时排在第一位，其余按从前到后的顺序选取，最多四个：
+按回车或点「平铺」立即排列选中的窗口，未选中的窗口保持原位。按 `Esc` 取消。平铺后再按一次 `CapsLock + G` 恢复原来的位置和尺寸。
 
 | 窗口数 | 布局 |
 | --- | --- |
 | 1 | 铺满可用区域 |
 | 2 | 左右各一半 |
 | 3 | 第一个窗口占左侧 60%，其余两个在右侧上下平分 |
-| 4 个及以上 | 选前四个排成 2 × 2，第一个窗口在左上 |
+| 4 | 排成 2 × 2，第一个窗口在左上 |
 
-再按一次，会恢复仍在平铺位置的窗口。手动移动或缩放过的窗口保留你调整后的位置和尺寸。
+只恢复仍在平铺位置的窗口。手动移动或缩放过的窗口保留你调整后的位置和尺寸。如果所有窗口都已手动调整，再按 `CapsLock + G` 会直接打开选择器。
 切换虚拟桌面后，原桌面上暂时不可见的窗口会保留恢复记录。工作区变化时，恢复的位置和尺寸会限制在新的工作区内。
 macOS 上没有窗口焦点时（例如点击桌面后），会平铺或恢复鼠标所在显示器上的窗口。
 平铺会略过最小化、隐藏、全屏和不可调整的窗口，并避开任务栏或菜单栏与 Dock。
 窗口尺寸受限时会先调整分割线或尝试其他布局，再减少参与窗口的数量，优先保留第一个窗口。
 退出布局的窗口会回到原位。支持的最大尺寸小于分区时，窗口可以在分区内保留留白。
 macOS 自动平铺时先尝试前四个窗口，也可用第五个窗口替补。手动选择时只使用勾选的窗口。被遮挡的平铺窗口会尝试提到前面。
-如果 macOS 仍在处理窗口操作，再按 `CapsLock + g` 会短暂显示「窗口操作进行中」。
+窗口列表只查询当前屏幕。应用长时间无响应时，其窗口可能暂时不在列表中，待应用恢复后可以重新选择。
+如果 macOS 仍在处理窗口操作，再按 `CapsLock + g` 会短暂显示「窗口操作进行中」。没有可平铺窗口或恢复失败时会显示提示，提示期间可立即重试。
 
 ## macOS 快捷键
 
 单独按下或长按 CapsLock 不再切换大写锁定，避免组合键未按完整时误开大写。
 需要切换大写锁定时使用 `CapsLock + Esc`（与 Windows 一致）。如果更新前大写已经开启，
-更新后按一次 `CapsLock + Esc` 关闭即可。此规则修改需要运行 `./macOS/update.sh`
+更新后按一次 `CapsLock + Esc` 关闭即可。此规则修改需要运行 `./update.sh`
 或删除旧规则后重新导入才能生效。
 
 macOS 防误触：同一次按住 CapsLock 期间，使用过方向、行首行尾或窗口快捷键后，
@@ -78,15 +77,14 @@ macOS 防误触：同一次按住 CapsLock 期间，使用过方向、行首行�
 | CapsLock + F1 / F2 | 外接显示器硬件亮度降低 / 提高 5 个百分点（Apple Silicon、DDC/CI） |
 | CapsLock + f | 切换当前窗口的原生全屏状态 |
 | CapsLock + r | 将当前窗口居中，并在屏幕 80% 和 50% 两档大小之间切换 |
-| CapsLock + g | 平铺当前显示器上的窗口，再按一次恢复 |
-| ⌘ + G | 选择当前显示器上的窗口，按回车平铺 |
+| CapsLock + G | 选择当前显示器上的窗口，按回车平铺，再按一次快捷键恢复 |
 | CapsLock + n | 把当前窗口移动到下一个屏幕 |
 | CapsLock + p | 把当前窗口移动到上一个屏幕 |
 | CapsLock + 1 / 2 / 3 | 把当前窗口移动到第 1 / 2 / 3 个屏幕 |
 
 ## macOS 外接显示器亮度
 
-运行 `./macOS/update.sh` 后，`CapsLock + F1` 降低亮度，`CapsLock + F2` 提高亮度。
+运行 `./update.sh` 后，`CapsLock + F1` 降低亮度，`CapsLock + F2` 提高亮度。
 该组合键会在 Karabiner 的功能键转换前处理，通常无需额外按 Fn；未按 CapsLock 时，
 F1/F2 保持原有行为。若外接键盘在固件层将 F1/F2 转为多媒体键，可能需要按 Fn
 或切换键盘的功能键模式。旧的 `CapsLock + [` / `CapsLock + ]` 不再用于调节亮度。
@@ -126,7 +124,7 @@ F1/F2 保持原有行为。若外接键盘在固件层将 F1/F2 转为多媒体�
 等待硬件锁超过 3 秒的操作报错退出。支持反复点按；目前不提供按住 F1/F2 自动连调。
 后台错误记录在 `~/Library/Logs/CapsLock-Pro/brightness.log`。
 若读取失败，检查显示器的 DDC/CI 设置、HDR/预设模式和连接方式。
-代码来源及 MIT 许可见 [第三方声明](macOS/THIRD_PARTY_NOTICES.md)。
+代码来源及 MIT 许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ## Swift 跨屏工具的使用方法
 
@@ -134,7 +132,7 @@ F1/F2 保持原有行为。若外接键盘在固件层将 F1/F2 转为多媒体�
 
 ```bash
 mkdir -p "$HOME/OneDrive/bin"
-swiftc -O macOS/src/move-window-display.swift -o "$HOME/OneDrive/bin/move-window-display"
+swiftc -O src/move-window-display.swift -o "$HOME/OneDrive/bin/move-window-display"
 ```
 
 如果系统提示找不到 `swiftc`，先安装 Xcode Command Line Tools：
@@ -165,7 +163,7 @@ xcode-select --install
 # 平铺当前屏幕上的窗口，再执行一次恢复
 ~/OneDrive/bin/move-window-display tile
 
-# 选择窗口后平铺
+# 选择窗口后平铺，再执行一次恢复
 ~/OneDrive/bin/move-window-display tile-select
 
 # 查看帮助
@@ -194,7 +192,6 @@ MWD_DEBUG=1 ~/OneDrive/bin/move-window-display next
 "$HOME/OneDrive/bin/move-window-display" --background next
 "$HOME/OneDrive/bin/move-window-display" --background prev
 "$HOME/OneDrive/bin/move-window-display" --background resize
-"$HOME/OneDrive/bin/move-window-display" --background tile
 "$HOME/OneDrive/bin/move-window-display" --background tile-select
 "$HOME/OneDrive/bin/move-window-display" --background 1
 "$HOME/OneDrive/bin/move-window-display" --background 2
@@ -206,12 +203,12 @@ MWD_DEBUG=1 ~/OneDrive/bin/move-window-display next
 窗口快捷键通过独立后台进程执行，避免后续快捷键终止尚未完成的全屏切换。
 窗口操作期间的新窗口命令会被忽略，请在动画结束后再次按键。
 后台错误信息写入 `~/Library/Logs/CapsLock-Pro/window.log`。
-本次升级同时修改了调用参数，需要运行 `./macOS/update.sh`，或编译后重新导入规则。
+本次升级同时修改了调用参数，需要运行 `./update.sh`，或编译后重新导入规则。
 
 ### 跨屏行为
 
-默认使用的 Swift 版本见 `macOS/src/move-window-display.swift`，主要行为如下。
-旧的 `macOS/move-window-to-display.applescript` 保留供参考，不包含本次 Swift 修复。
+默认使用的 Swift 版本见 `src/move-window-display.swift`，主要行为如下。
+旧的 `move-window-to-display.applescript` 保留供参考，不包含本次 Swift 修复。
 
 - 跨屏时保持窗口原尺寸；只有目标屏幕放不下时才会等比缩小，不会主动放大小窗口；
 - 尽量保持窗口在屏幕中的相对位置，并自动校正到菜单栏和 Dock 之外的可视区域；
@@ -225,7 +222,7 @@ MWD_DEBUG=1 ~/OneDrive/bin/move-window-display next
 
 ### macOS 回归检查
 
-在 macOS 上运行 `python3 macOS/tests/test_macos.py`，检查编译、跨屏尺寸计算、
+在 macOS 上运行 `python3 tests/test_macos.py`，检查编译、跨屏尺寸计算、
 后台进程隔离、操作互斥、手动亮度调节与浮层、自定义目录安装及旧服务清理。
 测试仅操作临时文件和测试进程，不修改现用 Karabiner 配置、不注册真实后台服务，
 也不移动真实窗口或修改真实显示器亮度。

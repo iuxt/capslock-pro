@@ -470,30 +470,6 @@
                             }
                         },
                         {
-                            "shell_command": "\"$HOME/OneDrive/bin/move-window-display\" --background tile"
-                        }
-                    ],
-                    "type": "basic"
-                }
-            ]
-        },
-        {
-            "description": "Command + g to choose windows to tile on the current display (need Accessibility permission)",
-            "manipulators": [
-                {
-                    "from": {
-                        "key_code": "g",
-                        "modifiers": {
-                            "mandatory": [
-                                "command"
-                            ],
-                            "optional": [
-                                "caps_lock"
-                            ]
-                        }
-                    },
-                    "to": [
-                        {
                             "shell_command": "\"$HOME/OneDrive/bin/move-window-display\" --background tile-select"
                         }
                     ],

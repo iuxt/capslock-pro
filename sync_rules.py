@@ -70,6 +70,8 @@ def update_profile(original, rules, previous):
     by_name = {r['description']: r for r in rules}
     remaining = dict(by_name)
     retired = {r.get('description') for r in previous if r.get('description')}
+    # Also retire the old shortcut if the imported asset has already been replaced.
+    retired.add('Command + g to choose windows to tile on the current display (need Accessibility permission)')
     spans = members(clean, start)
     chunks = []
     changed = False

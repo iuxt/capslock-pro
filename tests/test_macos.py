@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class MacOSTests(unittest.TestCase):
@@ -19,21 +19,21 @@ class MacOSTests(unittest.TestCase):
         cls.scratch = tempfile.TemporaryDirectory(prefix="capslock-pro-tests-")
         cls.directory = Path(cls.scratch.name)
         cls.binary = cls.directory / "move-window-display"
-        source = ROOT / "macOS/src/move-window-display.swift"
+        source = ROOT / "src/move-window-display.swift"
         subprocess.run(["swiftc", "-O", "-warnings-as-errors", str(source), "-o", str(cls.binary)], check=True)
         helpers = cls.directory / "helpers.swift"
         helpers.write_text(source.read_text().split("// MARK: - Arguments")[0]
-                           + (ROOT / "macOS/tests/helpers.swift").read_text())
+                           + (ROOT / "tests/helpers.swift").read_text())
         cls.harness = cls.directory / "helpers"
         subprocess.run(["swiftc", "-warnings-as-errors", str(helpers), "-o", str(cls.harness)], check=True)
 
-        brightness_source = ROOT / "macOS/src/display-brightness.swift"
+        brightness_source = ROOT / "src/display-brightness.swift"
         cls.brightness = cls.directory / "display-brightness"
         subprocess.run(["swiftc", "-O", "-warnings-as-errors", str(brightness_source),
                         "-o", str(cls.brightness)], check=True)
         brightness_helpers = cls.directory / "brightness-helpers.swift"
         brightness_helpers.write_text(brightness_source.read_text().split("// MARK: - Arguments")[0]
-                                      + (ROOT / "macOS/tests/brightness-helpers.swift").read_text())
+                                      + (ROOT / "tests/brightness-helpers.swift").read_text())
         cls.brightness_harness = cls.directory / "brightness-helpers"
         subprocess.run(["swiftc", "-warnings-as-errors", str(brightness_helpers),
                         "-o", str(cls.brightness_harness)], check=True)
@@ -101,22 +101,19 @@ class MacOSTests(unittest.TestCase):
                                (["--display", "0", "tile-select"], 2), (["tile-select", "extra"], 2)]:
             result = self.run_command([self.binary, *args])
             self.assertEqual(result.returncode, expected, result.stderr)
-        self.assertEqual(self.run_command(["bash", "-n", ROOT / "macOS/update.sh"]).returncode, 0)
+        self.assertEqual(self.run_command(["bash", "-n", ROOT / "update.sh"]).returncode, 0)
 
     def test_importable_rules_use_background(self):
-        rules = json.loads((ROOT / "macOS/Karabiner-Elements.json").read_text())
+        rules = json.loads((ROOT / "Karabiner-Elements.json").read_text())
         commands = [event["shell_command"] for rule in rules["rules"]
                     for manipulator in rule["manipulators"] for event in manipulator.get("to", [])
                     if "move-window-display" in event.get("shell_command", "")]
-        self.assertEqual(len(commands), 9)
+        self.assertEqual(len(commands), 8)
         self.assertTrue(all('" --background ' in command for command in commands))
-        tiling, picker = [m for rule in rules["rules"] for m in rule["manipulators"] if m["from"]["key_code"] == "g"]
+        tiling, = [m for rule in rules["rules"] for m in rule["manipulators"] if m["from"]["key_code"] == "g"]
         self.assertIn({"name": "caps_lock pressed", "type": "variable_if", "value": 1}, tiling["conditions"])
         self.assertEqual(tiling["to"][0]["set_variable"], {"name": "capslock_pro.toggle_armed", "value": 0})
-        self.assertTrue(tiling["to"][-1]["shell_command"].endswith('" --background tile'))
-        self.assertEqual(picker["from"]["modifiers"], {"mandatory": ["command"], "optional": ["caps_lock"]})
-        self.assertNotIn("conditions", picker)
-        self.assertTrue(picker["to"][-1]["shell_command"].endswith('" --background tile-select'))
+        self.assertTrue(tiling["to"][-1]["shell_command"].endswith('" --background tile-select'))
 
     def test_custom_install_and_migration(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as directory:
@@ -128,7 +125,7 @@ class MacOSTests(unittest.TestCase):
             shutil.copy2(self.binary, binary)
             shutil.copy2(self.brightness, bin_dir / "display-brightness")
             config_path = directory / "karabiner.json"
-            source = json.loads((ROOT / "macOS/Karabiner-Elements.json").read_text())
+            source = json.loads((ROOT / "Karabiner-Elements.json").read_text())
             old_rules = json.loads(json.dumps(source["rules"]))
             old_rules[0]["description"] = "CAPSLOCK + hjkl to arrow keys (Post CAPSLOCK if press CAPSLOCK alone)"
             for rule in old_rules:
@@ -137,6 +134,10 @@ class MacOSTests(unittest.TestCase):
                     rule["description"] = "CAPSLOCK + [ / ] to decrease / increase external display hardware brightness"
                     for m in rule["manipulators"]:
                         m["from"]["key_code"] = {"f1": "open_bracket", "f2": "close_bracket"}[m["from"]["key_code"]]
+            old_rules.append({
+                "description": "Command + g to choose windows to tile on the current display (need Accessibility permission)",
+                "manipulators": [{"from": {"key_code": "g", "modifiers": {"mandatory": ["command"]}}}]
+            })
             custom = {"description": "Unrelated", "manipulators": []}
             config = {"profiles": [
                 {"selected": True, "complex_modifications": {"rules": [custom] + old_rules}},
@@ -177,7 +178,7 @@ class MacOSTests(unittest.TestCase):
                        CAPSLOCK_TEST_LAUNCHCTL=str(directory / "launchctl-calls"),
                        PATH=str(shim_dir) + os.pathsep + os.environ["PATH"])
             for iteration in range(2):
-                result = self.run_command([ROOT / "macOS/update.sh"], env=env, cwd=directory)
+                result = self.run_command([ROOT / "update.sh"], env=env, cwd=directory)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 if iteration == 0:
                     backup = Path(str(config_path) + ".capslock-pro.backup")
@@ -225,7 +226,7 @@ class MacOSTests(unittest.TestCase):
     def test_commented_profiles_keep_custom_rules_priority_assets_and_backup(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as directory:
             d = Path(directory)
-            source = ROOT / "macOS/Karabiner-Elements.json"
+            source = ROOT / "Karabiner-Elements.json"
             rules = json.loads(source.read_text())["rules"]
             config = d / "karabiner.json"
             assets = d / "assets"
@@ -241,7 +242,7 @@ class MacOSTests(unittest.TestCase):
                 original = '// file comment\n{"profiles":[' + ','.join(profiles) + ']}'
                 config.write_text(original)
                 for iteration in range(2):
-                    result = self.run_command(["/usr/bin/python3", ROOT / "macOS/sync_rules.py", source,
+                    result = self.run_command(["/usr/bin/python3", ROOT / "sync_rules.py", source,
                                                assets, config, d])
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual((assets / "capslock-pro.json").read_bytes(), foreign)

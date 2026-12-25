@@ -52,6 +52,12 @@ case "tiling-display":
     precondition(tilingScreenIndex(focused: nil, onscreen: onscreen, pointer: pointer, screens: screens) == 1)
     precondition(tilingScreenIndex(focused: window, onscreen: [], pointer: pointer, screens: screens) == 1)
     precondition(tilingScreenIndex(focused: nil, onscreen: onscreen, pointer: pointer, screens: []) == nil)
+    let other = WindowIdentity(pid: 456, number: 17)
+    let behind = WindowIdentity(pid: 123, number: 44)
+    let mixed = onscreen + [OnscreenTileWindow(identity: other, frame: above),
+                            OnscreenTileWindow(identity: behind, frame: main)]
+    precondition(OnscreenTileWindow.onDisplay(0, from: mixed, screens: screens).map(\.identity) == [window, behind])
+    precondition(OnscreenTileWindow.onDisplay(1, from: mixed, screens: screens).map(\.identity) == [other])
 case "tiling-selection":
     let selection = TileSelection(count: 10)
     precondition(selection.indices.isEmpty)
@@ -128,6 +134,11 @@ case "tiling-restore":
     precondition(pending.flatMap(\.windows).map(\.identity) == [first.identity])
     let otherSpace = restoreTileSnapshots(&pending, in: area) { _, _ in .unavailable }
     precondition(!otherSpace.matched && pending.count == 1)
+
+    // Manually moved tiles must not consume a press if there is nothing left to restore.
+    var adjusted = pending
+    let skipped = restoreTileSnapshots(&adjusted, in: area) { _, _ in .skipped }
+    precondition(!skipped.matched && !skipped.failed && adjusted.isEmpty)
 
     pending.append(TileSnapshot(workArea: area, windows: [second]))
     try JSONEncoder().encode(pending).write(to: state)

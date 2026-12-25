@@ -7,7 +7,7 @@
 //   fullscreen  切换当前窗口的原生全屏状态
 //   resize  在屏幕 80% 和 50% 两档大小之间切换，并保持居中
 //   tile  平铺当前屏幕上的窗口，再执行一次恢复原位置和尺寸
-//   tile-select  选择当前屏幕的窗口，按选择顺序平铺
+//   tile-select  选择当前屏幕的窗口，按选择顺序平铺，再执行一次恢复
 //
 // 编译: mkdir -p ~/OneDrive/bin && swiftc -O move-window-display.swift -o ~/OneDrive/bin/move-window-display
 // 权限: 系统设置 -> 隐私与安全性 -> 辅助功能, 允许 karabiner_grabber (或本程序)
@@ -602,6 +602,7 @@ struct TileWindow {
     let identity: WindowIdentity
     let launchedAt: Date
     let frame: CGRect
+    let title: String?
 }
 
 struct TileRecord: Codable {
@@ -680,9 +681,9 @@ func restoreTileSnapshots(_ snapshots: inout [TileSnapshot], in area: CGRect,
             switch restore(record, target) {
             case .unavailable:
                 return true
-            case .obsolete:
+            case .obsolete, .skipped:
                 return false
-            case .skipped, .restored:
+            case .restored:
                 matched = true
                 return false
             case .failed(let retry):
@@ -700,6 +701,12 @@ struct OnscreenTileWindow {
     let identity: WindowIdentity
     let frame: CGRect
 
+    var center: CGPoint { CGPoint(x: frame.midX, y: frame.midY) }
+
+    static func onDisplay(_ screen: Int, from windows: [Self], screens: [ScreenGeometry]) -> [Self] {
+        windows.filter { screenIndex(containing: $0.center, screens: screens) == screen }
+    }
+
     static func list() -> [Self] {
         let onscreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                   kCGNullWindowID) as? [[String: Any]] ?? []
@@ -716,9 +723,23 @@ struct OnscreenTileWindow {
 
 func tilingScreenIndex(focused: WindowIdentity?, onscreen: [OnscreenTileWindow],
                        pointer: CGPoint, screens: [ScreenGeometry]) -> Int? {
-    let frame = onscreen.first { $0.identity == focused }?.frame
-    let point = frame.map { CGPoint(x: $0.midX, y: $0.midY) } ?? pointer
+    let point = onscreen.first { $0.identity == focused }?.center ?? pointer
     return screenIndex(containing: point, screens: screens)
+}
+
+// Resolve the display at key-down without starting AppKit in both processes.
+func shortcutTilingDisplay() -> CGDirectDisplayID? {
+    let center = focusedTileWindow().flatMap { focused in
+        OnscreenTileWindow.list().first { $0.identity == focused.identity }?.center
+    }
+    guard let point = center ?? CGEvent(source: nil)?.location else { return nil }
+    var display: CGDirectDisplayID = 0
+    var count: UInt32 = 0
+    if CGGetDisplaysWithPoint(point, 1, &display, &count) == .success, count > 0 { return display }
+    // A straddling window's center can fall in a gap between displays.
+    let screens = NSScreen.screens
+    guard let index = screenIndex(containing: point, screens: screenGeometries(screens)) else { return nil }
+    return displayID(screens[index])
 }
 
 func currentTilingScreen(focused: WindowIdentity?, onscreen: [OnscreenTileWindow],
@@ -829,7 +850,8 @@ struct TileWindowList {
         order = onscreen.map(\.identity)
     }
 
-    mutating func window(_ identity: WindowIdentity, on screen: Int, screens: [ScreenGeometry]) -> TileWindow? {
+    mutating func window(_ identity: WindowIdentity, on screen: Int, screens: [ScreenGeometry],
+                         includeTitle: Bool = false) -> TileWindow? {
         guard order.contains(identity),
               let app = NSRunningApplication(processIdentifier: identity.pid),
               !app.isHidden, let launchedAt = app.launchDate else { return nil }
@@ -840,7 +862,7 @@ struct TileWindowList {
         } else {
             if applications[identity.pid] == nil {
                 let application = AXUIElementCreateApplication(identity.pid)
-                AXUIElementSetMessagingTimeout(application, 0.3)
+                AXUIElementSetMessagingTimeout(application, 0.15)
                 let values = copyAttribute(application, kAXWindowsAttribute as String) as? [AnyObject] ?? []
                 var windows: [WindowIdentity: AXUIElement] = [:]
                 for value in values {
@@ -854,15 +876,24 @@ struct TileWindowList {
             element = window
         }
 
-        AXUIElementSetMessagingTimeout(element, 0.3)
-        guard stringValue(copyAttribute(element, kAXSubroleAttribute as String)) == kAXStandardWindowSubrole,
-              boolValue(copyAttribute(element, kAXMinimizedAttribute as String)) != true,
-              boolValue(copyAttribute(element, "AXFullScreen")) != true,
-              let frame = windowFrame(element),
-              screenIndex(containing: CGPoint(x: frame.midX, y: frame.midY), screens: screens) == screen,
+        AXUIElementSetMessagingTimeout(element, 0.15)
+        var names = [kAXSubroleAttribute, kAXMinimizedAttribute, "AXFullScreen",
+                     kAXPositionAttribute, kAXSizeAttribute] as [String]
+        if includeTitle { names.append(kAXTitleAttribute) }
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &result) == .success,
+              let values = result as? [AnyObject], values.count == names.count,
+              stringValue(values[0]) == kAXStandardWindowSubrole,
+              boolValue(values[1]) != true, boolValue(values[2]) != true,
+              let origin = pointValue(values[3]), let size = sizeValue(values[4]),
+              size.width > 0, size.height > 0 else { return nil }
+        let frame = CGRect(origin: origin, size: size)
+        guard screenIndex(containing: CGPoint(x: frame.midX, y: frame.midY), screens: screens) == screen,
               isAttributeSettable(element, kAXPositionAttribute as String),
               isAttributeSettable(element, kAXSizeAttribute as String) else { return nil }
-        return TileWindow(element: element, identity: identity, launchedAt: launchedAt, frame: frame)
+        AXUIElementSetMessagingTimeout(element, 0.3)
+        return TileWindow(element: element, identity: identity, launchedAt: launchedAt, frame: frame,
+                          title: includeTitle ? stringValue(values[5]) : nil)
     }
 }
 
@@ -877,7 +908,7 @@ struct TileChoice {
         let owner = NSRunningApplication(processIdentifier: window.identity.pid)
         app = owner?.localizedName ?? "应用"
         icon = owner?.icon
-        let name = stringValue(copyAttribute(window.element, kAXTitleAttribute as String)) ?? ""
+        let name = window.title ?? ""
         title = name.isEmpty ? "未命名窗口 #\(window.identity.number)" : name
     }
 }
@@ -1041,6 +1072,12 @@ func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
             dbg("tiling rejected size: requested \(target.size), got \(size)")
             return nil
         }
+        // A resize often leaves the window exactly where it needs to be.
+        if let origin = pointValue(copyAttribute(window, kAXPositionAttribute as String)),
+           nearlyEqual(origin, target.origin) {
+            let actual = CGRect(origin: origin, size: size)
+            if !fit || target.insetBy(dx: -2, dy: -2).contains(actual) { return actual }
+        }
     }
     setPoint(window, kAXPositionAttribute as String, target.origin)
     _ = waitForPosition(window, expected: target.origin, requireExpected: !fit)
@@ -1053,7 +1090,9 @@ func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
 }
 
 func restoreTilingIfNeeded(_ snapshots: inout [TileSnapshot], windows: inout TileWindowList,
-                           screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool? {
+                           screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool {
+    guard !snapshots.isEmpty else { return false }
+    let previousCount = snapshots.reduce(0) { $0 + $1.windows.count }
     let area = screens[screen].visibleFrame
     let restoration = restoreTileSnapshots(&snapshots, in: area) { record, target in
         guard let candidate = windows.window(record.identity, on: screen, screens: screens) else {
@@ -1067,16 +1106,19 @@ func restoreTilingIfNeeded(_ snapshots: inout [TileSnapshot], windows: inout Til
         writeStderr("move-window-display: 无法恢复窗口 \(record.identity.number) 的原始位置和尺寸")
         return .failed(retry: setTileFrame(candidate.element, to: record.tiled) != nil)
     }
-    if restoration.matched {
+    // Drop stale frames even when nothing was restored, then let this press open the picker.
+    if snapshots.reduce(0, { $0 + $1.windows.count }) != previousCount {
         if snapshots.isEmpty {
             try FileManager.default.removeItem(at: state)
         } else {
             try JSONEncoder().encode(snapshots).write(to: state, options: .atomic)
         }
-        return !restoration.failed
     }
-    return nil
+    if restoration.failed { throw TilingError.restoreFailed }
+    return restoration.matched
 }
+
+enum TilingError: Error { case noWindows, restoreFailed }
 
 func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
                state: URL, select: Bool) throws -> Bool {
@@ -1085,24 +1127,18 @@ func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
     let screens = screenGeometries(appKitScreens)
     var area = screens[screen].visibleFrame
     var snapshots = try TileSnapshot.load(from: state)
-    if !select, let restored = try restoreTilingIfNeeded(&snapshots, windows: &windows, screen: screen,
-                                                         screens: screens, state: state) {
-        return restored
-    }
+    if try restoreTilingIfNeeded(&snapshots, windows: &windows, screen: screen,
+                                screens: screens, state: state) { return true }
 
     var candidates: [TileWindow] = []
-    if let focused, let first = windows.window(focused, on: screen, screens: screens) { candidates.append(first) }
-    for id in windows.order where id != focused {
-        if let candidate = windows.window(id, on: screen, screens: screens) { candidates.append(candidate) }
+    let ordered = [focused].compactMap { $0 } + windows.order.filter { $0 != focused }
+    for id in ordered {
+        if let candidate = windows.window(id, on: screen, screens: screens, includeTitle: select) {
+            candidates.append(candidate)
+        }
         if !select && candidates.count == 5 { break }
     }
-    guard !candidates.isEmpty else {
-        if select {
-            showTilingNotice("当前屏幕没有可平铺的窗口，请退出全屏或切换桌面",
-                             on: displayID(appKitScreens[screen]), cache: state.deletingLastPathComponent())
-        }
-        return false
-    }
+    guard !candidates.isEmpty else { throw TilingError.noWindows }
     if select {
         let target = appKitScreens[screen]
         guard let display = displayID(target) else { return false }
@@ -1234,14 +1270,15 @@ guard AXIsProcessTrustedWithOptions(trustOptions) else {
     exit(1)
 }
 
+if case .tile = command {
+    // Bound the initial focus query as well as AX calls on newly returned elements.
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.15)
+}
+
 if background {
     let targetArguments: [String]
     if case .tile = command {
-        let appKitScreens = NSScreen.screens
-        let focused = focusedTileWindow()?.identity
-        guard let index = currentTilingScreen(focused: focused, onscreen: OnscreenTileWindow.list(),
-                                              appKitScreens: appKitScreens, screens: screenGeometries(appKitScreens)),
-              let display = displayID(appKitScreens[index]) else {
+        guard let display = shortcutTilingDisplay() else {
             writeStderr("move-window-display: 无法识别快捷键触发时的显示器")
             exit(1)
         }
@@ -1290,7 +1327,7 @@ do {
 if case .tile(let select) = command {
     let appKitScreens = NSScreen.screens
     let screens = screenGeometries(appKitScreens)
-    let focused = focusedTileWindow()
+    let focused = select && expectedDisplay != nil ? nil : focusedTileWindow()
     let onscreen = OnscreenTileWindow.list()
     let currentIndex: Int?
     if let expectedDisplay {
@@ -1305,11 +1342,19 @@ if case .tile(let select) = command {
         exit(1)
     }
     let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
-    let windows = TileWindowList(onscreen: onscreen, focused: focused)
+    let visible = OnscreenTileWindow.onDisplay(currentIndex, from: onscreen, screens: screens)
+    let windows = TileWindowList(onscreen: visible, focused: focused)
     do {
         if try runTiling(windows: windows, screen: currentIndex, appKitScreens: appKitScreens,
                          state: state, select: select) { exit(0) }
         writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
+    } catch let error as TilingError {
+        close(operationLock)
+        let message = error == .noWindows ? "当前屏幕没有可平铺的窗口，请退出全屏或切换桌面" : "部分窗口未能恢复原来的大小或位置"
+        if select { showTilingNotice(message, on: display, cache: cacheDirectory) }
+        if error == .noWindows && select { exit(0) }
+        writeStderr("move-window-display: \(message)")
+        exit(1)
     } catch {
         writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")
     }
