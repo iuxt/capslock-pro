@@ -1,3 +1,5 @@
+import AppKit
+
 let testArguments = Array(CommandLine.arguments.dropFirst())
 switch testArguments.first {
 case "protocol":
@@ -199,7 +201,7 @@ case "abandoned":
 case "enqueue":
     let cache = URL(fileURLWithPath: testArguments[1], isDirectory: true)
     if let lease = try enqueueBrightnessAdjustment(direction: 1, displayID: 42, cache: cache) {
-        try launchInBackground(executable: CommandLine.arguments[0], arguments: ["apply-mock", cache.path],
+        try launchInBackground(arguments: ["apply-mock", cache.path],
                                logPath: cache.appendingPathComponent("worker.log").path, workerFD: lease.fd)
         withExtendedLifetime(lease) {}
     }

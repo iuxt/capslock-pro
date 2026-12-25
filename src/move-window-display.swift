@@ -1,6 +1,6 @@
 // CapsLock Pro: macOS 窗口管理
 //
-// 用法: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile|tile-select]
+// 用法: capslock-pro window [--background] [next|prev|1..9|fullscreen|resize|tile|tile-select]
 //   next  移动到下一个屏幕 (默认)
 //   prev  移动到上一个屏幕
 //   1..9  移动到指定序号的屏幕
@@ -20,11 +20,6 @@ import Darwin
 let debug = ProcessInfo.processInfo.environment["MWD_DEBUG"] != nil
 let startedAt = Date()
 
-func writeStderr(_ message: String) {
-    guard let data = "\(message)\n".data(using: .utf8) else { return }
-    FileHandle.standardError.write(data)
-}
-
 func dbg(_ message: String) {
     guard debug else { return }
     let elapsed = Int(Date().timeIntervalSince(startedAt) * 1_000)
@@ -32,37 +27,6 @@ func dbg(_ message: String) {
 }
 
 // MARK: - Process lifecycle
-
-/// 使用独立进程组，让窗口操作可以在启动进程退出后继续。
-func launchInBackground(executable: String, arguments: [String], logPath: String) throws {
-    var attributes: posix_spawnattr_t?
-    var actions: posix_spawn_file_actions_t?
-    func check(_ error: Int32) throws {
-        if error != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
-    }
-    try check(posix_spawnattr_init(&attributes))
-    defer { posix_spawnattr_destroy(&attributes) }
-    try check(posix_spawn_file_actions_init(&actions))
-    defer { posix_spawn_file_actions_destroy(&actions) }
-    try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)))
-    try check(posix_spawnattr_setpgroup(&attributes, 0))
-    try check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
-    try check(posix_spawn_file_actions_addopen(
-        &actions, STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o600
-    ))
-    try check(posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO))
-
-    let strings = ([executable] + arguments).map { strdup($0) }
-    let environment = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") }
-    defer { (strings + environment).forEach { free($0) } }
-    guard (strings + environment).allSatisfy({ $0 != nil }) else {
-        throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
-    }
-    var argv = strings + [nil]
-    var envp = environment + [nil]
-    var pid: pid_t = 0
-    try check(posix_spawn(&pid, executable, &actions, &attributes, &argv, &envp))
-}
 
 /// 不排队，避免动画结束后对已经改变的焦点执行积压命令。退出时由内核释放锁。
 func acquireOperationLock(at path: String) throws -> Int32? {
@@ -324,14 +288,14 @@ func prepareWindowFrame(_ window: AXUIElement, initial: CGRect, fullScreen: Bool
     let frame = ordinaryFrame(initial: initial, fullScreen: fullScreen, exitAndWait: {
         guard setBoolean(window, "AXFullScreen", false) == .success,
               waitForBoolean(window, "AXFullScreen", expected: false, timeoutMs: 2_500) else {
-            writeStderr("move-window-display: 无法退出全屏状态")
+            writeStderr("capslock-pro window: 无法退出全屏状态")
             NSSound.beep()
             exit(1)
         }
         usleep(650_000)  // AXFullScreen changes before the Space animation finishes.
     }, readFrame: { windowFrame(window) })
     guard let frame else {
-        failMove("move-window-display: 无法读取退出全屏后的普通窗口尺寸",
+        failMove("capslock-pro window: 无法读取退出全屏后的普通窗口尺寸",
                  window: window, restoreFrame: nil, restoreFullScreen: true)
     }
     return frame
@@ -838,7 +802,7 @@ func revealTiles(_ placed: [(TileWindow, CGRect)], focused: WindowIdentity?, sel
     }
     let stillObstructed = obscuredTileWindows(Set(windows.keys), in: OnscreenTileWindow.list())
     if !stillObstructed.isEmpty {
-        writeStderr("move-window-display: 平铺后仍有 \(stillObstructed.count) 个窗口被遮挡")
+        writeStderr("capslock-pro window: 平铺后仍有 \(stillObstructed.count) 个窗口被遮挡")
     }
 }
 
@@ -1116,7 +1080,7 @@ func restoreTilingIfNeeded(_ snapshots: inout [TileSnapshot], windows: inout Til
         guard record.launchedAt == candidate.launchedAt else { return .obsolete }
         guard record.matches(launchedAt: candidate.launchedAt, frame: candidate.frame) else { return .skipped }
         if setTileFrame(candidate.element, to: target) != nil { return .restored }
-        writeStderr("move-window-display: 无法恢复窗口 \(record.identity.number) 的原始位置和尺寸")
+        writeStderr("capslock-pro window: 无法恢复窗口 \(record.identity.number) 的原始位置和尺寸")
         return .failed(retry: setTileFrame(candidate.element, to: record.tiled) != nil)
     }
     // Drop stale frames even when nothing was restored, then let this press open the picker.
@@ -1175,7 +1139,7 @@ func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
 
     func restore(_ candidate: TileWindow) -> Bool {
         guard setTileFrame(candidate.element, to: candidate.frame) != nil else {
-            writeStderr("move-window-display: 无法回滚窗口 \(candidate.identity.number) 的尺寸或位置")
+            writeStderr("capslock-pro window: 无法回滚窗口 \(candidate.identity.number) 的尺寸或位置")
             return false
         }
         return true
@@ -1187,10 +1151,10 @@ func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
             return .placed(actual)
         }
         if let minimum {
-            writeStderr("move-window-display: 窗口 \(candidate.identity.number) 在分区 \(target) 实际尺寸 \(minimum)，尝试调整布局")
+            writeStderr("capslock-pro window: 窗口 \(candidate.identity.number) 在分区 \(target) 实际尺寸 \(minimum)，尝试调整布局")
             return .limited(minimum)
         }
-        writeStderr("move-window-display: 窗口 \(candidate.identity.number) 无法移到分区 \(target)")
+        writeStderr("capslock-pro window: 窗口 \(candidate.identity.number) 无法移到分区 \(target)")
         return .rejected
     }, restore: restore) else { return false }
 
@@ -1209,9 +1173,6 @@ func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
     return true
 }
 
-let cacheDirectory = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Caches/CapsLock-Pro/Native", isDirectory: true)
-
 func performTiling(select: Bool, expectedDisplay: CGDirectDisplayID?) -> Int32 {
     let operationLock: Int32
     do {
@@ -1222,7 +1183,7 @@ func performTiling(select: Bool, expectedDisplay: CGDirectDisplayID?) -> Int32 {
         }
         operationLock = lock
     } catch {
-        writeStderr("move-window-display: 无法锁定窗口操作：\(error)")
+        writeStderr("capslock-pro window: 无法锁定窗口操作：\(error)")
         return 1
     }
     var notice: (String, CGDirectDisplayID)?
@@ -1243,7 +1204,7 @@ func performTiling(select: Bool, expectedDisplay: CGDirectDisplayID?) -> Int32 {
                                            appKitScreens: appKitScreens, screens: screens)
     }
     guard let currentIndex, let display = displayID(appKitScreens[currentIndex]) else {
-        writeStderr("move-window-display: 找不到用于窗口平铺的显示器")
+        writeStderr("capslock-pro window: 找不到用于窗口平铺的显示器")
         return 1
     }
     let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
@@ -1252,15 +1213,15 @@ func performTiling(select: Bool, expectedDisplay: CGDirectDisplayID?) -> Int32 {
     do {
         if try runTiling(windows: windows, screen: currentIndex, appKitScreens: appKitScreens,
                          state: state, select: select) { return 0 }
-        writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
+        writeStderr("capslock-pro window: 当前显示器无法完成窗口平铺或恢复")
     } catch let error as TilingError {
         let message = error == .noWindows ? "当前屏幕没有可平铺的窗口，请退出全屏或切换桌面" : "部分窗口未能恢复原来的大小或位置"
         if select { notice = (message, display) }
         if error == .noWindows && select { return 0 }
-        writeStderr("move-window-display: \(message)")
+        writeStderr("capslock-pro window: \(message)")
         return 1
     } catch {
-        writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")
+        writeStderr("capslock-pro window: 无法保存或读取平铺状态：\(error)")
     }
     NSSound.beep()
     return 1
@@ -1307,7 +1268,7 @@ func startPickerAgent(initialDisplay: CGDirectDisplayID) {
     defer { CFMessagePortInvalidate(port) }
 
     // Stop serving the old image after an upgrade. The next shortcut can start the new one.
-    let fd = open(CommandLine.arguments[0], O_EVTONLY)
+    let fd = open(executableURL.path, O_EVTONLY)
     var watcher: DispatchSourceFileSystemObject?
     if fd >= 0 {
         watcher = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
@@ -1332,402 +1293,405 @@ enum Destination {
     case index(Int)
 }
 
-enum Command {
+enum WindowCommand {
     case move(Destination)
     case toggleFullScreen
     case toggleWindowSize
     case tile(select: Bool)
 }
 
-let usage = "Usage: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile|tile-select]"
-var arguments = Array(CommandLine.arguments.dropFirst())
-let background = arguments.first == "--background"
-if background { arguments.removeFirst() }
+func runWindowCommand(_ args: [String]) {
+    let usage = "Usage: capslock-pro window [--background] [next|prev|1..9|fullscreen|resize|tile|tile-select]"
+    var arguments = args
+    let background = arguments.first == "--background"
+    if background { arguments.removeFirst() }
 
-var expectedWindow: WindowIdentity?
-var expectedDisplay: CGDirectDisplayID?
-if !background && arguments.first == "--window" {
-    guard arguments.count >= 3, let pid = pid_t(arguments[1]), pid > 0,
-          let number = CGWindowID(arguments[2]), number != 0 else { writeStderr(usage); exit(2) }
-    expectedWindow = WindowIdentity(pid: pid, number: number)
-    arguments.removeFirst(3)
-} else if !background && arguments.first == "--display" {
-    guard arguments.count == 3, let display = CGDirectDisplayID(arguments[1]), display != 0,
-          ["tile", "tile-select"].contains(arguments[2]) else { writeStderr(usage); exit(2) }
-    expectedDisplay = display
-    arguments.removeFirst(2)
-}
+    var expectedWindow: WindowIdentity?
+    var expectedDisplay: CGDirectDisplayID?
+    if !background && arguments.first == "--window" {
+        guard arguments.count >= 3, let pid = pid_t(arguments[1]), pid > 0,
+              let number = CGWindowID(arguments[2]), number != 0 else { writeStderr(usage); exit(2) }
+        expectedWindow = WindowIdentity(pid: pid, number: number)
+        arguments.removeFirst(3)
+    } else if !background && arguments.first == "--display" {
+        guard arguments.count == 3, let display = CGDirectDisplayID(arguments[1]), display != 0,
+              ["tile", "tile-select"].contains(arguments[2]) else { writeStderr(usage); exit(2) }
+        expectedDisplay = display
+        arguments.removeFirst(2)
+    }
 
-if arguments.first == "-h" || arguments.first == "--help" {
-    print(usage)
-    exit(0)
-}
+    if arguments.first == "-h" || arguments.first == "--help" {
+        print(usage)
+        exit(0)
+    }
 
-guard arguments.count <= 1 else {
-    writeStderr(usage)
-    exit(2)
-}
-
-let command: Command
-switch arguments.first ?? "next" {
-case "next":
-    command = .move(.next)
-case "prev":
-    command = .move(.previous)
-case "fullscreen":
-    command = .toggleFullScreen
-case "resize":
-    command = .toggleWindowSize
-case "tile", "tile-select":
-    command = .tile(select: arguments.first == "tile-select")
-case let value:
-    guard let index = Int(value), (1...9).contains(index) else {
+    guard arguments.count <= 1 else {
         writeStderr(usage)
         exit(2)
     }
-    command = .move(.index(index - 1))
-}
 
-// MARK: - Main
+    let command: WindowCommand
+    switch arguments.first ?? "next" {
+    case "next":
+        command = .move(.next)
+    case "prev":
+        command = .move(.previous)
+    case "fullscreen":
+        command = .toggleFullScreen
+    case "resize":
+        command = .toggleWindowSize
+    case "tile", "tile-select":
+        command = .tile(select: arguments.first == "tile-select")
+    case let value:
+        guard let index = Int(value), (1...9).contains(index) else {
+            writeStderr(usage)
+            exit(2)
+        }
+        command = .move(.index(index - 1))
+    }
 
-if background && arguments == ["tile-select"] && notifyPicker(pickerPortName) { exit(0) }
+    // MARK: - Main
 
-let trustOptions = [
-    kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true
-] as CFDictionary
-guard AXIsProcessTrustedWithOptions(trustOptions) else {
-    writeStderr("move-window-display: 缺少辅助功能权限")
-    exit(1)
-}
+    if background && arguments == ["tile-select"] && notifyPicker(pickerPortName) { exit(0) }
 
-if case .tile = command {
-    // Bound the initial focus query as well as AX calls on newly returned elements.
-    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.15)
-}
+    let trustOptions = [
+        kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true
+    ] as CFDictionary
+    guard AXIsProcessTrustedWithOptions(trustOptions) else {
+        writeStderr("capslock-pro window: 缺少辅助功能权限")
+        exit(1)
+    }
 
-if background {
-    let targetArguments: [String]
     if case .tile = command {
-        guard let display = shortcutTilingDisplay() else {
-            writeStderr("move-window-display: 无法识别快捷键触发时的显示器")
-            exit(1)
-        }
-        targetArguments = ["--display", String(display)]
-    } else {
-        guard let focused = focusedWindow(), let identity = WindowIdentity.capture(focused) else {
-            writeStderr("move-window-display: 无法识别快捷键触发时的窗口")
-            exit(1)
-        }
-        targetArguments = ["--window", String(identity.pid), String(identity.number)]
+        // Bound the initial focus query as well as AX calls on newly returned elements.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.15)
     }
+
+    if background {
+        let targetArguments: [String]
+        if case .tile = command {
+            guard let display = shortcutTilingDisplay() else {
+                writeStderr("capslock-pro window: 无法识别快捷键触发时的显示器")
+                exit(1)
+            }
+            targetArguments = ["--display", String(display)]
+        } else {
+            guard let focused = focusedWindow(), let identity = WindowIdentity.capture(focused) else {
+                writeStderr("capslock-pro window: 无法识别快捷键触发时的窗口")
+                exit(1)
+            }
+            targetArguments = ["--window", String(identity.pid), String(identity.number)]
+        }
+        do {
+            let logDirectory = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
+            try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+            try launchInBackground(
+                arguments: ["window"] + targetArguments + arguments,
+                logPath: logDirectory.appendingPathComponent("window.log").path
+            )
+            exit(0)
+        } catch {
+            writeStderr("capslock-pro window: 无法启动后台操作：\(error)")
+            exit(1)
+        }
+    }
+
+    if case .tile(let select) = command {
+        if select, let expectedDisplay {
+            startPickerAgent(initialDisplay: expectedDisplay)
+            exit(0)
+        }
+        exit(performTiling(select: select, expectedDisplay: expectedDisplay))
+    }
+
+    let operationLock: Int32
     do {
-        let logDirectory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
-        try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
-        try launchInBackground(
-            executable: URL(fileURLWithPath: CommandLine.arguments[0]).path,
-            arguments: targetArguments + arguments,
-            logPath: logDirectory.appendingPathComponent("window.log").path
-        )
-        exit(0)
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        guard let descriptor = try acquireOperationLock(at: cacheDirectory.appendingPathComponent("window.lock").path) else {
+            dbg("another window operation is still running; ignoring request")
+            exit(0)
+        }
+        operationLock = descriptor
     } catch {
-        writeStderr("move-window-display: 无法启动后台操作：\(error)")
+        writeStderr("capslock-pro window: 无法锁定窗口操作：\(error)")
         exit(1)
     }
-}
 
-if case .tile(let select) = command {
-    if select, let expectedDisplay {
-        startPickerAgent(initialDisplay: expectedDisplay)
-        exit(0)
-    }
-    exit(performTiling(select: select, expectedDisplay: expectedDisplay))
-}
+    defer { close(operationLock) }
 
-let operationLock: Int32
-do {
-    try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-    guard let descriptor = try acquireOperationLock(at: cacheDirectory.appendingPathComponent("window.lock").path) else {
-        dbg("another window operation is still running; ignoring request")
-        exit(0)
-    }
-    operationLock = descriptor
-} catch {
-    writeStderr("move-window-display: 无法锁定窗口操作：\(error)")
-    exit(1)
-}
-
-// 整次操作绑定同一个 AX 窗口，动画期间焦点变化不能改变操作对象。
-guard let window = targetWindow(expected: expectedWindow, focused: focusedWindow(), identify: WindowIdentity.capture) else {
-    if expectedWindow != nil {
-        dbg("target closed or focus changed before background worker started; ignoring request")
-        exit(0)
-    }
-    writeStderr("move-window-display: 无法获取当前窗口")
-    NSSound.beep()
-    exit(1)
-}
-var focusedPID: pid_t = 0
-AXUIElementGetPid(window, &focusedPID)
-let windowTitle = stringValue(copyAttribute(window, kAXTitleAttribute as String)) ?? ""
-let windowRole = stringValue(copyAttribute(window, kAXRoleAttribute as String)) ?? ""
-dbg("got focused window pid=\(focusedPID) role=\(windowRole) title=\(windowTitle)")
-
-if case .toggleFullScreen = command {
-    guard let isFullScreen = boolValue(copyAttribute(window, "AXFullScreen")),
-          isAttributeSettable(window, "AXFullScreen") else {
-        writeStderr("move-window-display: 当前窗口不支持原生全屏")
+    // 整次操作绑定同一个 AX 窗口，动画期间焦点变化不能改变操作对象。
+    guard let window = targetWindow(expected: expectedWindow, focused: focusedWindow(), identify: WindowIdentity.capture) else {
+        if expectedWindow != nil {
+            dbg("target closed or focus changed before background worker started; ignoring request")
+            exit(0)
+        }
+        writeStderr("capslock-pro window: 无法获取当前窗口")
         NSSound.beep()
         exit(1)
     }
+    var focusedPID: pid_t = 0
+    AXUIElementGetPid(window, &focusedPID)
+    let windowTitle = stringValue(copyAttribute(window, kAXTitleAttribute as String)) ?? ""
+    let windowRole = stringValue(copyAttribute(window, kAXRoleAttribute as String)) ?? ""
+    dbg("got focused window pid=\(focusedPID) role=\(windowRole) title=\(windowTitle)")
 
-    let targetState = !isFullScreen
-    dbg("setting full screen to \(targetState)")
-    guard setBoolean(window, "AXFullScreen", targetState) == .success,
-          waitForBoolean(window, "AXFullScreen", expected: targetState, timeoutMs: 2_500) else {
-        writeStderr("move-window-display: 无法切换全屏状态")
-        NSSound.beep()
+    if case .toggleFullScreen = command {
+        guard let isFullScreen = boolValue(copyAttribute(window, "AXFullScreen")),
+              isAttributeSettable(window, "AXFullScreen") else {
+            writeStderr("capslock-pro window: 当前窗口不支持原生全屏")
+            NSSound.beep()
+            exit(1)
+        }
+
+        let targetState = !isFullScreen
+        dbg("setting full screen to \(targetState)")
+        guard setBoolean(window, "AXFullScreen", targetState) == .success,
+              waitForBoolean(window, "AXFullScreen", expected: targetState, timeoutMs: 2_500) else {
+            writeStderr("capslock-pro window: 无法切换全屏状态")
+            NSSound.beep()
+            exit(1)
+        }
+        // 属性先更新，Space 动画随后结束；期间继续持锁。
+        usleep(650_000)
+        exit(0)
+    }
+
+    let screens = screenGeometries(NSScreen.screens)
+    guard !screens.isEmpty else { exit(0) }
+    dbg("screens=\(screens.map(\.visibleFrame))")
+
+    // 先在原始状态下确定当前和目标显示器。目标无效或未变化时，不触碰全屏状态。
+    guard let initialPosition = pointValue(copyAttribute(window, kAXPositionAttribute as String)),
+          let initialSize = sizeValue(copyAttribute(window, kAXSizeAttribute as String)),
+          initialSize.width > 0, initialSize.height > 0 else {
+        writeStderr("capslock-pro window: 无法读取当前窗口的位置或尺寸")
         exit(1)
     }
-    // 属性先更新，Space 动画随后结束；期间继续持锁。
-    usleep(650_000)
-    exit(0)
-}
+    let initialCenter = CGPoint(
+        x: initialPosition.x + initialSize.width / 2,
+        y: initialPosition.y + initialSize.height / 2
+    )
+    guard let currentIndex = screenIndex(containing: initialCenter, screens: screens) else { exit(0) }
+    let initialFrame = CGRect(origin: initialPosition, size: initialSize)
 
-let screens = screenGeometries(NSScreen.screens)
-guard !screens.isEmpty else { exit(0) }
-dbg("screens=\(screens.map(\.visibleFrame))")
+    if case .toggleWindowSize = command {
+        let target = screens[currentIndex].visibleFrame
+        let widthRatio = initialSize.width / target.width
+        let heightRatio = initialSize.height / target.height
+        let distanceFromLarge = abs(widthRatio - 0.80) + abs(heightRatio - 0.80)
+        let distanceFromSmall = abs(widthRatio - 0.50) + abs(heightRatio - 0.50)
+        let targetRatio: CGFloat = distanceFromLarge <= distanceFromSmall ? 0.50 : 0.80
 
-// 先在原始状态下确定当前和目标显示器。目标无效或未变化时，不触碰全屏状态。
-guard let initialPosition = pointValue(copyAttribute(window, kAXPositionAttribute as String)),
-      let initialSize = sizeValue(copyAttribute(window, kAXSizeAttribute as String)),
-      initialSize.width > 0, initialSize.height > 0 else {
-    writeStderr("move-window-display: 无法读取当前窗口的位置或尺寸")
-    exit(1)
-}
-let initialCenter = CGPoint(
-    x: initialPosition.x + initialSize.width / 2,
-    y: initialPosition.y + initialSize.height / 2
-)
-guard let currentIndex = screenIndex(containing: initialCenter, screens: screens) else { exit(0) }
-let initialFrame = CGRect(origin: initialPosition, size: initialSize)
+        let wasFullScreen = boolValue(copyAttribute(window, "AXFullScreen")) == true
+        let rollbackFrame = prepareWindowFrame(window, initial: initialFrame, fullScreen: wasFullScreen)
 
-if case .toggleWindowSize = command {
-    let target = screens[currentIndex].visibleFrame
-    let widthRatio = initialSize.width / target.width
-    let heightRatio = initialSize.height / target.height
-    let distanceFromLarge = abs(widthRatio - 0.80) + abs(heightRatio - 0.80)
-    let distanceFromSmall = abs(widthRatio - 0.50) + abs(heightRatio - 0.50)
-    let targetRatio: CGFloat = distanceFromLarge <= distanceFromSmall ? 0.50 : 0.80
+        guard isAttributeSettable(window, kAXSizeAttribute as String),
+              isAttributeSettable(window, kAXPositionAttribute as String) else {
+            failMove(
+                "capslock-pro window: 当前窗口不允许调整大小或位置",
+                window: window,
+                restoreFrame: rollbackFrame,
+                restoreFullScreen: wasFullScreen
+            )
+        }
 
+        let desiredSize = CGSize(
+            width: max(1, (target.width * targetRatio).rounded()),
+            height: max(1, (target.height * targetRatio).rounded())
+        )
+        let desiredOrigin = mappedOrigin(
+            in: target,
+            size: desiredSize,
+            xRatio: 0.5,
+            yRatio: 0.5
+        )
+        dbg(
+            "resizing on display \(currentIndex + 1) ratio=\(targetRatio) "
+                + "desiredOrigin=\(desiredOrigin) desiredSize=\(desiredSize)"
+        )
+
+        // 先移动到目标中心附近，再调整尺寸，最后按应用实际接受的尺寸精确居中。
+        _ = setPoint(window, kAXPositionAttribute as String, desiredOrigin)
+        guard setSize(window, kAXSizeAttribute as String, desiredSize) == .success else {
+            failMove(
+                "capslock-pro window: 当前窗口拒绝调整大小",
+                window: window,
+                restoreFrame: rollbackFrame,
+                restoreFullScreen: wasFullScreen
+            )
+        }
+        let actualSize = waitForSize(window, expected: desiredSize) ?? desiredSize
+        let centeredOrigin = mappedOrigin(
+            in: target,
+            size: actualSize,
+            xRatio: 0.5,
+            yRatio: 0.5
+        )
+        guard setPoint(window, kAXPositionAttribute as String, centeredOrigin) == .success,
+              waitForPosition(window, expected: centeredOrigin, requireExpected: true) != nil else {
+            failMove(
+                "capslock-pro window: 无法将窗口居中",
+                window: window,
+                restoreFrame: rollbackFrame,
+                restoreFullScreen: wasFullScreen
+            )
+        }
+        dbg("resized successfully to \(actualSize)")
+        exit(0)
+    }
+
+    guard case let .move(destination) = command else { exit(0) }
+    guard screens.count >= 2 else {
+        dbg("less than two screens")
+        exit(0)
+    }
+
+    let targetIndex: Int
+    switch destination {
+    case .next:
+        targetIndex = (currentIndex + 1) % screens.count
+    case .previous:
+        targetIndex = (currentIndex - 1 + screens.count) % screens.count
+    case .index(let index):
+        guard screens.indices.contains(index) else {
+            writeStderr("capslock-pro window: 显示器 \(index + 1) 不存在（当前共 \(screens.count) 个）")
+            exit(2)
+        }
+        targetIndex = index
+    }
+    guard targetIndex != currentIndex else { exit(0) }
+
+    // 原生全屏会拦截位置/尺寸写入：先退出，移动完成后在目标显示器恢复全屏。
     let wasFullScreen = boolValue(copyAttribute(window, "AXFullScreen")) == true
+    let wasMaximized = !wasFullScreen && fillsVisibleFrame(initialFrame, in: screens[currentIndex].visibleFrame)
     let rollbackFrame = prepareWindowFrame(window, initial: initialFrame, fullScreen: wasFullScreen)
+    let originalPosition = rollbackFrame.origin
+    let originalSize = rollbackFrame.size
 
-    guard isAttributeSettable(window, kAXSizeAttribute as String),
-          isAttributeSettable(window, kAXPositionAttribute as String) else {
-        failMove(
-            "move-window-display: 当前窗口不允许调整大小或位置",
-            window: window,
-            restoreFrame: rollbackFrame,
-            restoreFullScreen: wasFullScreen
-        )
-    }
+    let source = screens[currentIndex].visibleFrame
+    let target = screens[targetIndex].visibleFrame
+    let xRatio = relativeOrigin(
+        originalPosition.x,
+        length: originalSize.width,
+        in: source.minX...source.maxX
+    )
+    let yRatio = relativeOrigin(
+        originalPosition.y,
+        length: originalSize.height,
+        in: source.minY...source.maxY
+    )
+    let desiredSize = movedSize(originalSize, maximized: wasMaximized, in: target)
 
-    let desiredSize = CGSize(
-        width: max(1, (target.width * targetRatio).rounded()),
-        height: max(1, (target.height * targetRatio).rounded())
-    )
-    let desiredOrigin = mappedOrigin(
-        in: target,
-        size: desiredSize,
-        xRatio: 0.5,
-        yRatio: 0.5
-    )
     dbg(
-        "resizing on display \(currentIndex + 1) ratio=\(targetRatio) "
-            + "desiredOrigin=\(desiredOrigin) desiredSize=\(desiredSize)"
+        "window pos=\(originalPosition) size=\(originalSize) "
+            + "screen=\(currentIndex + 1)->\(targetIndex + 1) ratio=(\(xRatio), \(yRatio)) "
+            + "desiredSize=\(desiredSize)"
     )
 
-    // 先移动到目标中心附近，再调整尺寸，最后按应用实际接受的尺寸精确居中。
-    _ = setPoint(window, kAXPositionAttribute as String, desiredOrigin)
-    guard setSize(window, kAXSizeAttribute as String, desiredSize) == .success else {
+    guard isAttributeSettable(window, kAXPositionAttribute as String) else {
         failMove(
-            "move-window-display: 当前窗口拒绝调整大小",
+            "capslock-pro window: 当前窗口不允许移动",
             window: window,
             restoreFrame: rollbackFrame,
             restoreFullScreen: wasFullScreen
         )
     }
-    let actualSize = waitForSize(window, expected: desiredSize) ?? desiredSize
-    let centeredOrigin = mappedOrigin(
+
+    // 先把窗口交给目标屏幕管理。若先在小屏上放大，macOS/应用会把尺寸限制在原屏幕内。
+    let transferOrigin = mappedOrigin(
+        in: target,
+        size: originalSize,
+        xRatio: xRatio,
+        yRatio: yRatio
+    )
+    setPoint(window, kAXPositionAttribute as String, transferOrigin)
+    let transferredPosition = waitForPosition(window, expected: transferOrigin) ?? transferOrigin
+    dbg("transfer position \(transferOrigin) -> \(transferredPosition)")
+
+    var actualSize = sizeValue(copyAttribute(window, kAXSizeAttribute as String)) ?? originalSize
+    if !nearlyEqual(actualSize, desiredSize) {
+        if setSize(window, kAXSizeAttribute as String, desiredSize) == .success {
+            actualSize = waitForSize(window, expected: desiredSize) ?? actualSize
+            // 刚跨屏时窗口管理器偶尔只接受一个维度；稳定后补写一次即可。
+            if !nearlyEqual(actualSize, desiredSize),
+               setSize(window, kAXSizeAttribute as String, desiredSize) == .success {
+                actualSize = waitForSize(window, expected: desiredSize) ?? actualSize
+            }
+            dbg("size \(desiredSize) -> \(actualSize)")
+        } else {
+            dbg("window rejected size change; moving without resizing")
+        }
+    }
+
+    let finalOrigin = mappedOrigin(
         in: target,
         size: actualSize,
-        xRatio: 0.5,
-        yRatio: 0.5
+        xRatio: xRatio,
+        yRatio: yRatio
     )
-    guard setPoint(window, kAXPositionAttribute as String, centeredOrigin) == .success,
-          waitForPosition(window, expected: centeredOrigin, requireExpected: true) != nil else {
+    setPoint(window, kAXPositionAttribute as String, finalOrigin)
+    guard let actualPosition = waitForPosition(window, expected: finalOrigin) else {
         failMove(
-            "move-window-display: 无法将窗口居中",
+            "capslock-pro window: 无法确认窗口移动结果",
             window: window,
             restoreFrame: rollbackFrame,
             restoreFullScreen: wasFullScreen
         )
     }
-    dbg("resized successfully to \(actualSize)")
-    exit(0)
-}
+    dbg("final position \(finalOrigin) -> \(actualPosition)")
 
-guard case let .move(destination) = command else { exit(0) }
-guard screens.count >= 2 else {
-    dbg("less than two screens")
-    exit(0)
-}
-
-let targetIndex: Int
-switch destination {
-case .next:
-    targetIndex = (currentIndex + 1) % screens.count
-case .previous:
-    targetIndex = (currentIndex - 1 + screens.count) % screens.count
-case .index(let index):
-    guard screens.indices.contains(index) else {
-        writeStderr("move-window-display: 显示器 \(index + 1) 不存在（当前共 \(screens.count) 个）")
-        exit(2)
-    }
-    targetIndex = index
-}
-guard targetIndex != currentIndex else { exit(0) }
-
-// 原生全屏会拦截位置/尺寸写入：先退出，移动完成后在目标显示器恢复全屏。
-let wasFullScreen = boolValue(copyAttribute(window, "AXFullScreen")) == true
-let wasMaximized = !wasFullScreen && fillsVisibleFrame(initialFrame, in: screens[currentIndex].visibleFrame)
-let rollbackFrame = prepareWindowFrame(window, initial: initialFrame, fullScreen: wasFullScreen)
-let originalPosition = rollbackFrame.origin
-let originalSize = rollbackFrame.size
-
-let source = screens[currentIndex].visibleFrame
-let target = screens[targetIndex].visibleFrame
-let xRatio = relativeOrigin(
-    originalPosition.x,
-    length: originalSize.width,
-    in: source.minX...source.maxX
-)
-let yRatio = relativeOrigin(
-    originalPosition.y,
-    length: originalSize.height,
-    in: source.minY...source.maxY
-)
-let desiredSize = movedSize(originalSize, maximized: wasMaximized, in: target)
-
-dbg(
-    "window pos=\(originalPosition) size=\(originalSize) "
-        + "screen=\(currentIndex + 1)->\(targetIndex + 1) ratio=(\(xRatio), \(yRatio)) "
-        + "desiredSize=\(desiredSize)"
-)
-
-guard isAttributeSettable(window, kAXPositionAttribute as String) else {
-    failMove(
-        "move-window-display: 当前窗口不允许移动",
-        window: window,
-        restoreFrame: rollbackFrame,
-        restoreFullScreen: wasFullScreen
+    // 应用可能因标题栏安全区或自身最小尺寸修正几像素；只要窗口中心进入目标屏幕就算成功。
+    let verifiedSize = sizeValue(copyAttribute(window, kAXSizeAttribute as String)) ?? actualSize
+    let finalCenter = CGPoint(
+        x: actualPosition.x + verifiedSize.width / 2,
+        y: actualPosition.y + verifiedSize.height / 2
     )
-}
+    if !screens[targetIndex].frame.contains(finalCenter) {
+        failMove(
+            "capslock-pro window: 窗口移动失败",
+            window: window,
+            restoreFrame: rollbackFrame,
+            restoreFullScreen: wasFullScreen
+        )
+    }
 
-// 先把窗口交给目标屏幕管理。若先在小屏上放大，macOS/应用会把尺寸限制在原屏幕内。
-let transferOrigin = mappedOrigin(
-    in: target,
-    size: originalSize,
-    xRatio: xRatio,
-    yRatio: yRatio
-)
-setPoint(window, kAXPositionAttribute as String, transferOrigin)
-let transferredPosition = waitForPosition(window, expected: transferOrigin) ?? transferOrigin
-dbg("transfer position \(transferOrigin) -> \(transferredPosition)")
+    if wasMaximized && !fillsVisibleFrame(CGRect(origin: actualPosition, size: verifiedSize), in: target) {
+        // 已确认窗口进入目标屏幕；应用限制尺寸时保留实际大小，不撤销跨屏移动。
+        dbg("window cannot fill target visible frame; keeping it on target display")
+    }
 
-var actualSize = sizeValue(copyAttribute(window, kAXSizeAttribute as String)) ?? originalSize
-if !nearlyEqual(actualSize, desiredSize) {
-    if setSize(window, kAXSizeAttribute as String, desiredSize) == .success {
-        actualSize = waitForSize(window, expected: desiredSize) ?? actualSize
-        // 刚跨屏时窗口管理器偶尔只接受一个维度；稳定后补写一次即可。
-        if !nearlyEqual(actualSize, desiredSize),
-           setSize(window, kAXSizeAttribute as String, desiredSize) == .success {
-            actualSize = waitForSize(window, expected: desiredSize) ?? actualSize
+    if wasFullScreen {
+        dbg("restoring full screen on display \(targetIndex + 1)")
+        guard setBoolean(window, "AXFullScreen", true) == .success,
+              waitForBoolean(window, "AXFullScreen", expected: true, timeoutMs: 2_500) else {
+            writeStderr("capslock-pro window: 窗口已移动，但无法恢复全屏状态")
+            NSSound.beep()
+            exit(1)
         }
-        dbg("size \(desiredSize) -> \(actualSize)")
-    } else {
-        dbg("window rejected size change; moving without resizing")
-    }
-}
 
-let finalOrigin = mappedOrigin(
-    in: target,
-    size: actualSize,
-    xRatio: xRatio,
-    yRatio: yRatio
-)
-setPoint(window, kAXPositionAttribute as String, finalOrigin)
-guard let actualPosition = waitForPosition(window, expected: finalOrigin) else {
-    failMove(
-        "move-window-display: 无法确认窗口移动结果",
-        window: window,
-        restoreFrame: rollbackFrame,
-        restoreFullScreen: wasFullScreen
-    )
-}
-dbg("final position \(finalOrigin) -> \(actualPosition)")
-
-// 应用可能因标题栏安全区或自身最小尺寸修正几像素；只要窗口中心进入目标屏幕就算成功。
-let verifiedSize = sizeValue(copyAttribute(window, kAXSizeAttribute as String)) ?? actualSize
-let finalCenter = CGPoint(
-    x: actualPosition.x + verifiedSize.width / 2,
-    y: actualPosition.y + verifiedSize.height / 2
-)
-if !screens[targetIndex].frame.contains(finalCenter) {
-    failMove(
-        "move-window-display: 窗口移动失败",
-        window: window,
-        restoreFrame: rollbackFrame,
-        restoreFullScreen: wasFullScreen
-    )
-}
-
-if wasMaximized && !fillsVisibleFrame(CGRect(origin: actualPosition, size: verifiedSize), in: target) {
-    // 已确认窗口进入目标屏幕；应用限制尺寸时保留实际大小，不撤销跨屏移动。
-    dbg("window cannot fill target visible frame; keeping it on target display")
-}
-
-if wasFullScreen {
-    dbg("restoring full screen on display \(targetIndex + 1)")
-    guard setBoolean(window, "AXFullScreen", true) == .success,
-          waitForBoolean(window, "AXFullScreen", expected: true, timeoutMs: 2_500) else {
-        writeStderr("move-window-display: 窗口已移动，但无法恢复全屏状态")
-        NSSound.beep()
-        exit(1)
+        // 等待全屏 Space 的切换动画结束，再确认全屏窗口确实落在目标显示器。
+        usleep(650_000)
+        guard let fullScreenPosition = pointValue(
+            copyAttribute(window, kAXPositionAttribute as String)
+        ), let fullScreenSize = sizeValue(
+            copyAttribute(window, kAXSizeAttribute as String)
+        ) else {
+            writeStderr("capslock-pro window: 无法确认全屏窗口的位置")
+            NSSound.beep()
+            exit(1)
+        }
+        let fullScreenCenter = CGPoint(
+            x: fullScreenPosition.x + fullScreenSize.width / 2,
+            y: fullScreenPosition.y + fullScreenSize.height / 2
+        )
+        guard screens[targetIndex].frame.contains(fullScreenCenter) else {
+            writeStderr("capslock-pro window: 全屏窗口未进入目标显示器")
+            NSSound.beep()
+            exit(1)
+        }
+        dbg("full screen restored at \(fullScreenPosition) size=\(fullScreenSize)")
     }
 
-    // 等待全屏 Space 的切换动画结束，再确认全屏窗口确实落在目标显示器。
-    usleep(650_000)
-    guard let fullScreenPosition = pointValue(
-        copyAttribute(window, kAXPositionAttribute as String)
-    ), let fullScreenSize = sizeValue(
-        copyAttribute(window, kAXSizeAttribute as String)
-    ) else {
-        writeStderr("move-window-display: 无法确认全屏窗口的位置")
-        NSSound.beep()
-        exit(1)
-    }
-    let fullScreenCenter = CGPoint(
-        x: fullScreenPosition.x + fullScreenSize.width / 2,
-        y: fullScreenPosition.y + fullScreenSize.height / 2
-    )
-    guard screens[targetIndex].frame.contains(fullScreenCenter) else {
-        writeStderr("move-window-display: 全屏窗口未进入目标显示器")
-        NSSound.beep()
-        exit(1)
-    }
-    dbg("full screen restored at \(fullScreenPosition) size=\(fullScreenSize)")
+    dbg("moved successfully")
 }
-
-dbg("moved successfully")

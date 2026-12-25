@@ -6,10 +6,10 @@ enum Action: Equatable {
     case arrow(Int, command: Bool = false)
     case newLine, toggle, window(String), brightness(String)
 
-    var command: (String, String)? {
+    var backgroundArguments: [String]? {
         switch self {
-        case .window(let arg): return ("move-window-display", arg)
-        case .brightness(let arg): return ("display-brightness", arg)
+        case .window(let arg): return ["window", "--background", arg]
+        case .brightness(let arg): return ["brightness", "--background", arg]
         default: return nil
         }
     }

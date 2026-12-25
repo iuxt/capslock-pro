@@ -17,25 +17,20 @@ class MacOSTests(unittest.TestCase):
     def setUpClass(cls):
         cls.scratch = tempfile.TemporaryDirectory(prefix="capslock-pro-tests-")
         cls.directory = Path(cls.scratch.name)
-        cls.binary = cls.directory / "move-window-display"
-        source = ROOT / "src/move-window-display.swift"
-        subprocess.run(["swiftc", "-O", "-warnings-as-errors", str(source), "-o", str(cls.binary)], check=True)
-        helpers = cls.directory / "helpers.swift"
-        helpers.write_text(source.read_text().split("// MARK: - Arguments")[0]
-                           + (ROOT / "tests/helpers.swift").read_text())
-        cls.harness = cls.directory / "helpers"
-        subprocess.run(["swiftc", "-warnings-as-errors", str(helpers), "-o", str(cls.harness)], check=True)
+        build = cls.directory / "standalone"
+        subprocess.run(["make", f"BUILD_DIR={build}", "SWIFTFLAGS=-O -warnings-as-errors"],
+                       cwd=ROOT, check=True)
+        cls.binary = build / "capslock-pro"
 
-        brightness_source = ROOT / "src/display-brightness.swift"
-        cls.brightness = cls.directory / "display-brightness"
-        subprocess.run(["swiftc", "-O", "-warnings-as-errors", str(brightness_source),
-                        "-o", str(cls.brightness)], check=True)
-        brightness_helpers = cls.directory / "brightness-helpers.swift"
-        brightness_helpers.write_text(brightness_source.read_text().split("// MARK: - Arguments")[0]
-                                      + (ROOT / "tests/brightness-helpers.swift").read_text())
-        cls.brightness_harness = cls.directory / "brightness-helpers"
-        subprocess.run(["swiftc", "-warnings-as-errors", str(brightness_helpers),
-                        "-o", str(cls.brightness_harness)], check=True)
+        def compile_tests(name, *sources):
+            output = cls.directory / name
+            subprocess.run(["swiftc", "-warnings-as-errors", *sources, f"tests/{name}/main.swift",
+                            "-o", output], cwd=ROOT, check=True)
+            return output
+
+        cls.keyboard = compile_tests("keyboard", "src/keyboard/Keyboard.swift", "src/keyboard/Mapping.swift")
+        cls.harness = compile_tests("window", "src/Process.swift", "src/move-window-display.swift")
+        cls.brightness_harness = compile_tests("brightness", "src/Process.swift", "src/display-brightness.swift")
 
     @classmethod
     def tearDownClass(cls):
@@ -97,14 +92,24 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "tiling-obstruction"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_arguments_and_shell_syntax(self):
+    def test_keyboard(self):
+        result = self.run_command([self.keyboard])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_single_executable(self):
+        self.assertEqual(list(self.binary.parent.iterdir()), [self.binary])
+        for command in ([], ["window"], ["brightness"]):
+            result = self.run_command([self.binary, *command, "--help"], cwd=self.binary.parent)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(" ".join(["capslock-pro", *command]), result.stdout)
+
+    def test_window_arguments(self):
         for args, expected in [(["--help"], 0), (["--background", "--help"], 0),
                                (["invalid"], 2), (["--background", "invalid"], 2), (["next", "extra"], 2),
                                (["--display", "0", "tile"], 2), (["--display", "1", "next"], 2),
                                (["--display", "0", "tile-select"], 2), (["tile-select", "extra"], 2)]:
-            result = self.run_command([self.binary, *args])
+            result = self.run_command([self.binary, "window", *args])
             self.assertEqual(result.returncode, expected, result.stderr)
-        self.assertEqual(self.run_command(["bash", "-n", ROOT / "run.sh"]).returncode, 0)
 
     def test_brightness_protocol_and_arguments(self):
         result = self.run_command([self.brightness_harness, "protocol"])
@@ -112,7 +117,7 @@ class MacOSTests(unittest.TestCase):
         for args, expected in [(["--help"], 0), (["--background", "--help"], 0),
                                ([], 2), (["invalid"], 2), (["--watch"], 2), (["get", "invalid"], 2),
                                (["get", "-1"], 2), (["list", "3"], 2), (["up", "3", "extra"], 2)]:
-            result = self.run_command([self.brightness, *args])
+            result = self.run_command([self.binary, "brightness", *args])
             self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_toast_activity_during_pending_brightness(self):

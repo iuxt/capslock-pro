@@ -10,44 +10,6 @@ struct BrightnessError: Error, CustomStringConvertible {
     init(_ message: String) { description = message }
 }
 
-func writeStderr(_ message: String) {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
-}
-
-// Give DDC workers their own process group so launcher termination cannot interrupt a write.
-func launchInBackground(executable: String, arguments: [String], logPath: String, workerFD: Int32? = nil) throws {
-    var attributes: posix_spawnattr_t?
-    var actions: posix_spawn_file_actions_t?
-    func check(_ error: Int32) throws {
-        if error != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(error)) }
-    }
-    try check(posix_spawnattr_init(&attributes))
-    defer { posix_spawnattr_destroy(&attributes) }
-    try check(posix_spawn_file_actions_init(&actions))
-    defer { posix_spawn_file_actions_destroy(&actions) }
-    try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)))
-    try check(posix_spawnattr_setpgroup(&attributes, 0))
-    try check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
-    try check(posix_spawn_file_actions_addopen(
-        &actions, STDOUT_FILENO, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o600
-    ))
-    try check(posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO))
-
-    // dup2 in the child clears CLOEXEC and retains the same flock across the handoff.
-    if let workerFD { try check(posix_spawn_file_actions_adddup2(&actions, workerFD, 3)) }
-
-    let strings = ([executable] + arguments).map { strdup($0) }
-    let environment = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") }
-    defer { (strings + environment).forEach { free($0) } }
-    guard (strings + environment).allSatisfy({ $0 != nil }) else {
-        throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOMEM))
-    }
-    var argv = strings + [nil]
-    var envp = environment + [nil]
-    var pid: pid_t = 0
-    try check(posix_spawn(&pid, executable, &actions, &attributes, &argv, &envp))
-}
-
 // Serialize DDC traffic, including reads and write verification, across processes.
 // Bound the wait when another hardware operation stalls.
 func acquireBrightnessLock(at path: String, timeout: Double = 3) throws -> Int32 {
@@ -305,8 +267,7 @@ func launchBrightnessToastIfNeeded(displayID: UInt32, cache: URL) throws {
     let log = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
     try FileManager.default.createDirectory(at: log, withIntermediateDirectories: true)
-    try launchInBackground(executable: URL(fileURLWithPath: CommandLine.arguments[0]).path,
-                           arguments: ["--toast", String(displayID)],
+    try launchInBackground(arguments: ["brightness", "--toast", String(displayID)],
                            logPath: log.appendingPathComponent("brightness.log").path)
 }
 
@@ -393,7 +354,7 @@ struct BrightnessAdjustmentPaths {
         do {
             try showBrightnessToast(value.target, displayID: displayID, cache: cache,
                                     pending: value.pending, failed: value.failed)
-        } catch { writeStderr("display-brightness: 无法显示亮度提示：\(error)") }
+        } catch { writeStderr("capslock-pro brightness: 无法显示亮度提示：\(error)") }
     }
 }
 
@@ -504,7 +465,7 @@ func applyBrightnessAdjustments(displayID: UInt32, cache: URL, lease: Brightness
         } catch {
             failure = error
             actual = try? read()
-            writeStderr("display-brightness: \(error)")
+            writeStderr("capslock-pro brightness: \(error)")
         }
         do {
             let gate = try acquireBrightnessLock(at: paths.gate)
@@ -652,34 +613,6 @@ func runBrightnessToast(displayID: UInt32, cache: URL) throws {
     app.run()
 }
 
-// MARK: - Arguments
-let cache = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Caches/CapsLock-Pro/Native", isDirectory: true)
-let usage = "Usage: display-brightness [--background] [list|get|up|down] [display-id]"
-var arguments = Array(CommandLine.arguments.dropFirst())
-let background = arguments.first == "--background"
-if background { arguments.removeFirst() }
-if arguments == ["--help"] || arguments == ["-h"] { print(usage); exit(0) }
-if !background, arguments.count == 2, arguments[0] == "--toast", let id = UInt32(arguments[1]) {
-    do {
-        try runBrightnessToast(displayID: id, cache: cache)
-        exit(0)
-    } catch { writeStderr("display-brightness: \(error)"); exit(1) }
-}
-if !background, arguments.count == 2, arguments[0] == "--apply", let id = UInt32(arguments[1]) {
-    do {
-        guard let lease = BrightnessWorkerLease(inherited: 3, path: BrightnessAdjustmentPaths(cache: cache, displayID: id).owner) else {
-            throw BrightnessError("亮度后台进程缺少有效的锁")
-        }
-        try runBrightnessAdjustmentWorker(displayID: id, cache: cache, lease: lease)
-        exit(0)
-    } catch { writeStderr("display-brightness: \(error)"); exit(1) }
-}
-guard (1...2).contains(arguments.count), ["list", "get", "up", "down"].contains(arguments[0]),
-      arguments.count == 1 || (arguments[0] != "list" && UInt32(arguments[1]) != nil) else {
-    writeStderr(usage); exit(2)
-}
-
 func runBrightnessAdjustmentWorker(displayID: UInt32, cache: URL, lease: BrightnessWorkerLease) throws {
     var display: DDCDisplay?
     func withDisplay<T>(_ operation: (DDCDisplay) throws -> T) throws -> T {
@@ -693,7 +626,30 @@ func runBrightnessAdjustmentWorker(displayID: UInt32, cache: URL, lease: Brightn
                                    write: { value in _ = try withDisplay { try $0.setBrightness(value) } })
 }
 
-func run() throws {
+// MARK: - Arguments
+
+func runBrightnessCommand(_ args: [String]) throws {
+    let cache = cacheDirectory
+    let usage = "Usage: capslock-pro brightness [--background] [list|get|up|down] [display-id]"
+    var arguments = args
+    let background = arguments.first == "--background"
+    if background { arguments.removeFirst() }
+    if arguments == ["--help"] || arguments == ["-h"] { print(usage); exit(0) }
+    if !background, arguments.count == 2, arguments[0] == "--toast", let id = UInt32(arguments[1]) {
+        return try runBrightnessToast(displayID: id, cache: cache)
+    }
+    if !background, arguments.count == 2, arguments[0] == "--apply", let id = UInt32(arguments[1]) {
+        let path = BrightnessAdjustmentPaths(cache: cache, displayID: id).owner
+        guard let lease = BrightnessWorkerLease(inherited: 3, path: path) else {
+            throw BrightnessError("亮度后台进程缺少有效的锁")
+        }
+        return try runBrightnessAdjustmentWorker(displayID: id, cache: cache, lease: lease)
+    }
+    guard (1...2).contains(arguments.count), ["list", "get", "up", "down"].contains(arguments[0]),
+          arguments.count == 1 || (arguments[0] != "list" && UInt32(arguments[1]) != nil) else {
+        writeStderr(usage); exit(2)
+    }
+
     #if !arch(arm64)
     throw BrightnessError("目前仅支持 Apple Silicon Mac")
     #else
@@ -707,13 +663,12 @@ func run() throws {
         let logs = home.appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         if background, let lease {
-            try launchInBackground(executable: URL(fileURLWithPath: CommandLine.arguments[0]).path,
-                                   arguments: ["--apply", String(id)],
+            try launchInBackground(arguments: ["brightness", "--apply", String(id)],
                                    logPath: logs.appendingPathComponent("brightness.log").path, workerFD: lease.fd)
             withExtendedLifetime(lease) {}
         }
         do { try launchBrightnessToastIfNeeded(displayID: id, cache: cache) }
-        catch { writeStderr("display-brightness: 无法启动亮度提示：\(error)") }
+        catch { writeStderr("capslock-pro brightness: 无法启动亮度提示：\(error)") }
         if !background {
             if let lease { try runBrightnessAdjustmentWorker(displayID: id, cache: cache, lease: lease) }
             let paths = BrightnessAdjustmentPaths(cache: cache, displayID: id)
@@ -729,8 +684,8 @@ func run() throws {
     if background {
         let logs = home.appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        try launchInBackground(executable: URL(fileURLWithPath: CommandLine.arguments[0]).path,
-                               arguments: arguments, logPath: logs.appendingPathComponent("brightness.log").path)
+        try launchInBackground(arguments: ["brightness"] + arguments,
+                               logPath: logs.appendingPathComponent("brightness.log").path)
         return
     }
     let screens = NSScreen.screens
@@ -750,9 +705,4 @@ func run() throws {
     let brightness = try DDCDisplay(displayID: id, api: DisplayAPI()).brightness()
     print("\(screen.localizedName): \(brightness.current)/\(brightness.maximum)")
     #endif
-}
-
-do { try run() } catch {
-    writeStderr("display-brightness: \(error)")
-    exit(1)
 }

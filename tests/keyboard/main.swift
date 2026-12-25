@@ -29,6 +29,8 @@ func testKeyboard() {
         (kVK_ANSI_P, .window("prev")), (kVK_ANSI_1, .window("1")),
         (kVK_ANSI_2, .window("2")), (kVK_ANSI_3, .window("3"))
     ]
+    check(Action.window("next").backgroundArguments == ["window", "--background", "next"])
+    check(Action.brightness("up").backgroundArguments == ["brightness", "--background", "up"])
     check(Keyboard.bindings.count == cases.count)
     for (key, action) in cases {
         var keyboard = Keyboard()

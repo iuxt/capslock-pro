@@ -1,4 +1,5 @@
-// 由 test_macos.py 与生产源码的函数部分一起编译，无需辅助功能权限。
+import AppKit
+
 let testArguments = Array(CommandLine.arguments.dropFirst())
 let pickerRequest = DispatchSemaphore(value: 0)
 switch testArguments[0] {

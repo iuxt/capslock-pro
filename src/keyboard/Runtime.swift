@@ -1,21 +1,14 @@
 import AppKit
 import Carbon.HIToolbox
 
-func warn(_ message: String) {
-    FileHandle.standardError.write(Data("\(message)\n".utf8))
-}
-
 final class Runtime {
     private var keyboard = Keyboard()
     private var tap: CFMachPort?
-    private let bin: URL
     private let work = DispatchQueue(label: "local.capslock-pro.native.actions")
     private var running = false
     private var failure: Error?
     private var secure = IsSecureEventInputEnabled()
     private var sleeping = false
-
-    init(bin: URL) { self.bin = bin }
 
     func installTap() throws {
         let mask = [CGEventType.keyDown, .keyUp, Stroke.mediaType].reduce(CGEventMask(0)) {
@@ -49,18 +42,18 @@ final class Runtime {
     }
 
     private func dispatch(_ action: Action) {
-        work.async { [bin] in
+        work.async {
             do {
                 if action == .toggle { try toggleCapsLock(); return }
-                guard let (program, argument) = action.command else { return }
+                guard let arguments = action.backgroundArguments else { return }
                 let child = Process()
-                child.executableURL = bin.appendingPathComponent(program)
-                child.arguments = ["--background", argument]
+                child.executableURL = executableURL
+                child.arguments = arguments
                 child.standardInput = FileHandle.nullDevice
                 try child.run()
                 child.waitUntilExit()
-                if child.terminationStatus != 0 { warn("\(program) \(argument) 执行失败") }
-            } catch { warn("\(error)") }
+                if child.terminationStatus != 0 { writeStderr("\(arguments.joined(separator: " ")) 执行失败") }
+            } catch { writeStderr("\(error)") }
         }
     }
 
@@ -111,8 +104,8 @@ final class Runtime {
         defer { uninstallTap() }
         try session.apply(keyboards())
         running = true
-        print("CapsLock Pro 正在运行。按 Ctrl+C 退出并恢复键位，或在另一终端运行 ./run.sh restore。")
-        if secure { warn("安全输入已开启，快捷键可能不可用") }
+        print("CapsLock Pro 正在运行。按 Ctrl+C 退出并恢复键位，或在另一终端运行 \(CommandLine.arguments[0]) restore。")
+        if secure { writeStderr("安全输入已开启，快捷键可能不可用") }
         let center = NSWorkspace.shared.notificationCenter
         let sleep = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.sleeping = true

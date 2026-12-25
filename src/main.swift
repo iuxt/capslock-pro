@@ -33,11 +33,18 @@ func withSession(stop: Bool, _ body: (MappingSession, URL) throws -> Void) throw
 }
 
 func main() throws {
-    let mode = CommandLine.arguments.dropFirst().first ?? "status"
-    let bin = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
-    let runtime = Runtime(bin: bin)
+    let usage = "用法：capslock-pro status | start | restore | window [参数] | brightness [参数]"
+    let args = CommandLine.arguments.dropFirst()
+    let mode = args.first ?? "status"
+    let parameters = Array(args.dropFirst())
     switch mode {
-    case "status":
+    case "window":
+        return runWindowCommand(parameters)
+    case "brightness":
+        return try runBrightnessCommand(parameters)
+    case "-h", "--help":
+        print(usage)
+    case "status" where parameters.isEmpty:
         let devices = try keyboards()
         for device in devices {
             let count = try device.read().count
@@ -46,29 +53,30 @@ func main() throws {
         print("系统控制 \(AXIsProcessTrusted())，发送事件 \(CGPreflightPostEventAccess())，监听事件 \(CGPreflightListenEventAccess())，安全输入 \(IsSecureEventInputEnabled())")
         _ = try bootID()
         if CGPreflightPostEventAccess() {
+            let runtime = Runtime()
             try runtime.installTap()
             runtime.uninstallTap()
             print("事件过滤器创建成功，已立即释放，未改键")
         }
-    case "start":
+    case "start" where parameters.isEmpty:
         try withSession(stop: false) { session, stopFile in
             try session.restore(keyboards())
             do {
-                try runtime.run(session: session, stopFile: stopFile)
+                try Runtime().run(session: session, stopFile: stopFile)
             } catch {
                 do { try session.restore(keyboards()) }
-                catch let restoreError { warn("恢复失败：\(restoreError)，请重新运行 restore") }
+                catch let restoreError { writeStderr("恢复失败：\(restoreError)，请重新运行 restore") }
                 throw error
             }
             try session.restore(keyboards())
             print("已退出并恢复键位。")
         }
-    case "restore":
+    case "restore" where parameters.isEmpty:
         try withSession(stop: true) { session, _ in try session.restore(keyboards()) }
         print("CapsLock Pro 已停止，键位恢复检查完成。")
-    default: throw Failure("用法：capslock-pro status | start | restore")
+    default: throw Failure(usage)
     }
 }
 
 do { try main() }
-catch { warn("\(error)"); exit(1) }
+catch { writeStderr("\(error)"); exit(1) }

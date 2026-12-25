@@ -4,19 +4,21 @@ macOS 原生 Swift 快捷键工具。运行时通过 IOKit 把物理 CapsLock �
 
 ## 启动和退出
 
-需要 macOS 和 Swift 编译器。如果找不到 `swiftc`，先运行 `xcode-select --install`。在仓库根目录执行以下命令。
+运行时只需要 macOS 和一个 `capslock-pro` 可执行文件。窗口管理和亮度调节都已内置，后台任务也使用同一个文件。
+
+从源码构建时，在仓库根目录运行 `make`，生成 `.build/capslock-pro`。如果缺少 `make` 或 `swiftc`，先运行 `xcode-select --install`。构建完成后可直接运行，也可单独复制该文件到其他目录。
 
 ```bash
-./run.sh status
-./run.sh start
+./.build/capslock-pro status
+./.build/capslock-pro start
 ```
 
-`status` 显示键盘、权限和安全输入状态。已有发送事件权限时，会短暂创建并释放事件过滤器，不会改键。若启动失败，请在「系统设置 → 隐私与安全性」中检查当前终端的辅助功能和输入监控权限。窗口工具可能需要单独授权。
+`status` 显示键盘、权限和安全输入状态。已有发送事件权限时，会短暂创建并释放事件过滤器，不会改键。若启动失败，请在「系统设置 → 隐私与安全性」中检查当前终端的辅助功能和输入监控权限。
 
-`start` 会按需编译并在终端前台运行。按 **Ctrl+C** 退出并恢复键位。在另一个终端停止程序或异常退出后恢复键位，可运行以下命令。
+`start` 会在终端前台运行。按 **Ctrl+C** 退出并恢复键位。在另一个终端停止程序或异常退出后恢复键位，可运行以下命令。
 
 ```bash
-./run.sh restore
+./.build/capslock-pro restore
 ```
 
 恢复时只移除本程序添加的 CapsLock → F18 映射。已经调整的窗口、亮度和大写锁定状态会保留。
@@ -69,19 +71,13 @@ macOS 原生 Swift 快捷键工具。运行时通过 IOKit 把物理 CapsLock �
 - 安全输入期间组合键可能失效或输入原字母。多把键盘共享按键状态。
 - 运行锁和键位恢复记录位于 `~/Library/Application Support/CapsLock-Pro/Native/`，不记录输入内容。窗口和亮度缓存位于 `~/Library/Caches/CapsLock-Pro/Native/`。
 
-## 构建与测试
+## 子命令与测试
+
+查看窗口和亮度子命令的参数。
 
 ```bash
-./run.sh build
-./run.sh test
-python3 tests/test_macos.py
+./.build/capslock-pro window --help
+./.build/capslock-pro brightness --help
 ```
 
-`build` 将 `src/keyboard/` 下的主程序和 `src/` 下的窗口、亮度工具编译到根目录的 `.build/`。`test` 检查组合键、事件转换和模拟设备的映射恢复。Python 回归测试检查窗口布局、后台进程和亮度调节，不移动真实窗口或改变显示器亮度。
-
-可用以下命令查看两个工具的参数。
-
-```bash
-./.build/move-window-display --help
-./.build/display-brightness --help
-```
+修改源码后运行 `make` 重新构建。运行 `make test` 需要 Python 3，测试会在临时目录编译并检查单文件运行、组合键、事件转换、模拟设备的映射恢复、窗口布局、后台进程和亮度调节，不移动真实窗口或改变显示器亮度。
