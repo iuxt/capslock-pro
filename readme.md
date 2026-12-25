@@ -34,6 +34,10 @@ Windows 和 macOS 均可按 `CapsLock + r`，将当前窗口居中，并在当�
 
 ## 窗口平铺
 
+macOS 按 `⌘G` 可以从当前显示器的所有可平铺窗口里选 1 到 4 个。点击窗口或按左侧数字键（1–9）勾选，再按一次取消勾选。也可以用 `↑` / `↓` 移动，按空格勾选。右侧圆圈里的数字表示平铺顺序。
+
+按回车或点「平铺」立即排列选中的窗口，按 `Esc` 取消。再次按 `⌘G` 可以重新选择，未选中的窗口保持原位。`CapsLock + G` 可恢复平铺前的位置和尺寸。新规则会占用部分应用的「查找下一个」快捷键，可在 Karabiner 中单独禁用 `Command + g` 规则。
+
 Windows 和 macOS 均可按 `CapsLock + g`，整理当前窗口所在显示器的可用区域。当前窗口可调整时排在第一位，其余按从前到后的顺序选取，最多四个：
 
 | 窗口数 | 布局 |
@@ -49,7 +53,7 @@ macOS 上没有窗口焦点时（例如点击桌面后），会平铺或恢复�
 平铺会略过最小化、隐藏、全屏和不可调整的窗口，并避开任务栏或菜单栏与 Dock。
 窗口尺寸受限时会先调整分割线或尝试其他布局，再减少参与窗口的数量，优先保留第一个窗口。
 退出布局的窗口会回到原位。支持的最大尺寸小于分区时，窗口可以在分区内保留留白。
-macOS 先尝试前四个窗口，也可用第五个窗口替补。被遮挡的平铺窗口会尝试提到前面。
+macOS 自动平铺时先尝试前四个窗口，也可用第五个窗口替补。手动选择时只使用勾选的窗口。被遮挡的平铺窗口会尝试提到前面。
 如果 macOS 仍在处理窗口操作，再按 `CapsLock + g` 会短暂显示「窗口操作进行中」。
 
 ## macOS 快捷键
@@ -75,6 +79,7 @@ macOS 防误触：同一次按住 CapsLock 期间，使用过方向、行首行�
 | CapsLock + f | 切换当前窗口的原生全屏状态 |
 | CapsLock + r | 将当前窗口居中，并在屏幕 80% 和 50% 两档大小之间切换 |
 | CapsLock + g | 平铺当前显示器上的窗口，再按一次恢复 |
+| ⌘ + G | 选择当前显示器上的窗口，按回车平铺 |
 | CapsLock + n | 把当前窗口移动到下一个屏幕 |
 | CapsLock + p | 把当前窗口移动到上一个屏幕 |
 | CapsLock + 1 / 2 / 3 | 把当前窗口移动到第 1 / 2 / 3 个屏幕 |
@@ -160,6 +165,9 @@ xcode-select --install
 # 平铺当前屏幕上的窗口，再执行一次恢复
 ~/OneDrive/bin/move-window-display tile
 
+# 选择窗口后平铺
+~/OneDrive/bin/move-window-display tile-select
+
 # 查看帮助
 ~/OneDrive/bin/move-window-display --help
 ```
@@ -187,6 +195,7 @@ MWD_DEBUG=1 ~/OneDrive/bin/move-window-display next
 "$HOME/OneDrive/bin/move-window-display" --background prev
 "$HOME/OneDrive/bin/move-window-display" --background resize
 "$HOME/OneDrive/bin/move-window-display" --background tile
+"$HOME/OneDrive/bin/move-window-display" --background tile-select
 "$HOME/OneDrive/bin/move-window-display" --background 1
 "$HOME/OneDrive/bin/move-window-display" --background 2
 "$HOME/OneDrive/bin/move-window-display" --background 3

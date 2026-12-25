@@ -69,6 +69,10 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "tiling"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tiling_selection_order_limit_and_repeated_selection(self):
+        result = self.run_command([self.harness, "tiling-selection"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_tiling_preserves_other_spaces_and_restores_after_work_area_changes(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as directory:
             result = self.run_command([self.harness, "tiling-restore", Path(directory) / "tiles.json"])
@@ -93,7 +97,8 @@ class MacOSTests(unittest.TestCase):
     def test_arguments_and_shell_syntax(self):
         for args, expected in [(["--help"], 0), (["--background", "--help"], 0),
                                (["invalid"], 2), (["--background", "invalid"], 2), (["next", "extra"], 2),
-                               (["--display", "0", "tile"], 2), (["--display", "1", "next"], 2)]:
+                               (["--display", "0", "tile"], 2), (["--display", "1", "next"], 2),
+                               (["--display", "0", "tile-select"], 2), (["tile-select", "extra"], 2)]:
             result = self.run_command([self.binary, *args])
             self.assertEqual(result.returncode, expected, result.stderr)
         self.assertEqual(self.run_command(["bash", "-n", ROOT / "macOS/update.sh"]).returncode, 0)
@@ -103,12 +108,15 @@ class MacOSTests(unittest.TestCase):
         commands = [event["shell_command"] for rule in rules["rules"]
                     for manipulator in rule["manipulators"] for event in manipulator.get("to", [])
                     if "move-window-display" in event.get("shell_command", "")]
-        self.assertEqual(len(commands), 8)
+        self.assertEqual(len(commands), 9)
         self.assertTrue(all('" --background ' in command for command in commands))
-        tiling = next(m for rule in rules["rules"] for m in rule["manipulators"] if m["from"]["key_code"] == "g")
+        tiling, picker = [m for rule in rules["rules"] for m in rule["manipulators"] if m["from"]["key_code"] == "g"]
         self.assertIn({"name": "caps_lock pressed", "type": "variable_if", "value": 1}, tiling["conditions"])
         self.assertEqual(tiling["to"][0]["set_variable"], {"name": "capslock_pro.toggle_armed", "value": 0})
         self.assertTrue(tiling["to"][-1]["shell_command"].endswith('" --background tile'))
+        self.assertEqual(picker["from"]["modifiers"], {"mandatory": ["command"], "optional": ["caps_lock"]})
+        self.assertNotIn("conditions", picker)
+        self.assertTrue(picker["to"][-1]["shell_command"].endswith('" --background tile-select'))
 
     def test_custom_install_and_migration(self):
         with tempfile.TemporaryDirectory(dir=self.directory) as directory:

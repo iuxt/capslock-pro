@@ -52,6 +52,34 @@ case "tiling-display":
     precondition(tilingScreenIndex(focused: nil, onscreen: onscreen, pointer: pointer, screens: screens) == 1)
     precondition(tilingScreenIndex(focused: window, onscreen: [], pointer: pointer, screens: screens) == 1)
     precondition(tilingScreenIndex(focused: nil, onscreen: onscreen, pointer: pointer, screens: []) == nil)
+case "tiling-selection":
+    let selection = TileSelection(count: 10)
+    precondition(selection.indices.isEmpty)
+    for index in [9, 2, 7, 1, 4] { selection.toggle(index) }
+    precondition(selection.indices == [9, 2, 7, 1])
+    for index in [2, 4, -1, 10] { selection.toggle(index) }
+    precondition(selection.indices == [9, 7, 1, 4])
+
+    let area = CGRect(x: 0, y: 25, width: 1440, height: 900)
+    let placed = applyTileLayout(selection.indices, in: area, place: { _, frame in .placed(frame) },
+                                 restore: { _ in false })!
+    precondition(placed.map { $0.0 } == [9, 7, 1, 4] && placed[0].1.origin == area.origin)
+    let launched = Date(timeIntervalSinceReferenceDate: 12)
+    let original = area.insetBy(dx: 100, dy: 160)
+    let initial = placed.map { index, frame in
+        TileRecord(identity: WindowIdentity(pid: 42, number: CGWindowID(index)),
+                   launchedAt: launched, original: original, tiled: frame)
+    }
+    var snapshots = [TileSnapshot(workArea: area, windows: initial)]
+    let moved = original.offsetBy(dx: 24, dy: 12)
+    let again = [TileRecord(identity: initial[0].identity, launchedAt: launched,
+                            original: initial[0].tiled, tiled: area),
+                 TileRecord(identity: initial[2].identity, launchedAt: launched,
+                            original: moved, tiled: original)]
+    saveTileRecords(again, in: area, snapshots: &snapshots)
+    precondition(snapshots.count == 2)
+    precondition(snapshots[0].windows.map(\.identity) == [initial[1].identity, initial[3].identity])
+    precondition(snapshots[1].windows.map(\.original) == [original, moved])
 case "tiling":
     let area = CGRect(x: -1440, y: -105, width: 1365, height: 851)
     let limits = Array(repeating: CGSize(width: 1, height: 1), count: 4)

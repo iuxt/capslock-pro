@@ -1,17 +1,19 @@
 // CapsLock Pro: 把当前前台窗口移动到其他屏幕 (Swift 版本)
 //
-// 用法: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile]
+// 用法: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile|tile-select]
 //   next  移动到下一个屏幕 (默认)
 //   prev  移动到上一个屏幕
 //   1..9  移动到指定序号的屏幕
 //   fullscreen  切换当前窗口的原生全屏状态
 //   resize  在屏幕 80% 和 50% 两档大小之间切换，并保持居中
 //   tile  平铺当前屏幕上的窗口，再执行一次恢复原位置和尺寸
+//   tile-select  选择当前屏幕的窗口，按选择顺序平铺
 //
 // 编译: mkdir -p ~/OneDrive/bin && swiftc -O move-window-display.swift -o ~/OneDrive/bin/move-window-display
 // 权限: 系统设置 -> 隐私与安全性 -> 辅助功能, 允许 karabiner_grabber (或本程序)
 
 import AppKit
+import SwiftUI
 import ApplicationServices
 import Foundation
 import Darwin
@@ -640,6 +642,25 @@ func tileRestorationFrame(_ original: CGRect, previousArea: CGRect, area: CGRect
                   y: clamp(original.minY, area.minY, area.maxY - height), width: width, height: height)
 }
 
+// Re-selecting an unchanged tile should still restore its pre-tiling frame.
+func saveTileRecords(_ records: [TileRecord], in area: CGRect, snapshots: inout [TileSnapshot]) {
+    var updated = records
+    snapshots = snapshots.compactMap { snapshot in
+        let remaining = snapshot.windows.filter { old in
+            guard let index = updated.firstIndex(where: { $0.identity == old.identity }) else { return true }
+            let new = updated[index]
+            if old.matches(launchedAt: new.launchedAt, frame: new.original) {
+                let original = tileRestorationFrame(old.original, previousArea: snapshot.workArea, area: area)
+                updated[index] = TileRecord(identity: new.identity, launchedAt: new.launchedAt,
+                                            original: original, tiled: new.tiled)
+            }
+            return false
+        }
+        return remaining.isEmpty ? nil : TileSnapshot(workArea: snapshot.workArea, windows: remaining)
+    }
+    snapshots.append(TileSnapshot(workArea: area, windows: updated))
+}
+
 enum TileRestoreResult {
     case unavailable
     case obsolete
@@ -708,7 +729,7 @@ func currentTilingScreen(focused: WindowIdentity?, onscreen: [OnscreenTileWindow
     return tilingScreenIndex(focused: focused, onscreen: onscreen, pointer: pointer, screens: screens)
 }
 
-func showTilingBusy(on display: CGDirectDisplayID?, cache: URL) {
+func showTilingNotice(_ message: String, on display: CGDirectDisplayID?, cache: URL) {
     let screens = NSScreen.screens
     guard let screen = screens.first(where: { displayID($0) == display })
             ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? screens.first,
@@ -717,7 +738,7 @@ func showTilingBusy(on display: CGDirectDisplayID?, cache: URL) {
     defer { close(lock) }
 
     NSApplication.shared.setActivationPolicy(.accessory)
-    let label = NSTextField(labelWithString: "窗口操作进行中")
+    let label = NSTextField(labelWithString: message)
     label.font = .systemFont(ofSize: 13, weight: .medium)
     label.sizeToFit()
     label.setFrameOrigin(NSPoint(x: 16, y: 10))
@@ -742,7 +763,7 @@ func showTilingBusy(on display: CGDirectDisplayID?, cache: URL) {
     panel.setFrameOrigin(NSPoint(x: screen.visibleFrame.midX - view.frame.width / 2,
                                  y: screen.visibleFrame.minY + 72))
     panel.orderFrontRegardless()
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.9))
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: message.count > 12 ? 2 : 0.9))
     panel.orderOut(nil)
 }
 
@@ -769,9 +790,16 @@ func obscuredTileWindows(_ tiles: Set<WindowIdentity>, in order: [OnscreenTileWi
     return obscured
 }
 
-/// Raise only covered tiles. Preserve the initially focused window and leave
-/// unrelated windows in place.
-func revealTiles(_ placed: [(TileWindow, CGRect)], focused: WindowIdentity) {
+/// In automatic mode preserve focus. For explicit selection bring the first pick to the front.
+func revealTiles(_ placed: [(TileWindow, CGRect)], focused: WindowIdentity?, selected: Bool) {
+    if selected, let first = placed.first?.0 {
+        for (window, _) in placed.reversed() {
+            AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
+        }
+        NSRunningApplication(processIdentifier: first.identity.pid)?.activate(options: [])
+        return
+    }
+    guard let focused else { return }
     let windows = Dictionary(uniqueKeysWithValues: placed.map { ($0.0.identity, $0.0.element) })
     let obstructed = obscuredTileWindows(Set(windows.keys), in: OnscreenTileWindow.list())
     guard !obstructed.isEmpty, let original = windows[focused], focusedTileWindow()?.identity == focused else { return }
@@ -838,6 +866,152 @@ struct TileWindowList {
     }
 }
 
+// MARK: - Window picker
+
+struct TileChoice {
+    let app: String
+    let title: String
+    let icon: NSImage?
+
+    init(_ window: TileWindow) {
+        let owner = NSRunningApplication(processIdentifier: window.identity.pid)
+        app = owner?.localizedName ?? "应用"
+        icon = owner?.icon
+        let name = stringValue(copyAttribute(window.element, kAXTitleAttribute as String)) ?? ""
+        title = name.isEmpty ? "未命名窗口 #\(window.identity.number)" : name
+    }
+}
+
+final class TileSelection: ObservableObject {
+    @Published private(set) var indices: [Int] = []
+    @Published var cursor = 0
+    let count: Int
+
+    init(count: Int) { self.count = count }
+
+    func toggle(_ index: Int) {
+        guard (0..<count).contains(index) else { return }
+        cursor = index
+        if let position = indices.firstIndex(of: index) {
+            indices.remove(at: position)
+        } else if indices.count < 4 {
+            indices.append(index)
+        }
+    }
+}
+
+struct TilePickerView: View {
+    let choices: [TileChoice]
+    @ObservedObject var selection: TileSelection
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("选择平铺窗口").font(.headline)
+                Spacer()
+                Text("已选 \(selection.indices.count) / 4").foregroundColor(.secondary)
+            }.padding(16)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(choices.indices, id: \.self) { index in
+                            row(index).id(index)
+                        }
+                    }.padding(.horizontal, 8)
+                }
+                .onChange(of: selection.cursor) { _, index in proxy.scrollTo(index) }
+            }
+            Divider()
+            HStack {
+                Text("数字键或点击选择，按选择顺序平铺").font(.caption).foregroundColor(.secondary)
+                Spacer()
+                Button("取消") { NSApp.stopModal(withCode: .cancel) }
+                Button("平铺") { NSApp.stopModal(withCode: .OK) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(selection.indices.isEmpty)
+            }.padding(16)
+        }
+    }
+
+    func row(_ index: Int) -> some View {
+        let choice = choices[index]
+        let position = selection.indices.firstIndex(of: index)
+        return Button { selection.toggle(index) } label: {
+            HStack(spacing: 10) {
+                Text(index < 9 ? "\(index + 1)" : "").monospacedDigit().foregroundColor(.secondary)
+                    .frame(width: 16)
+                if let icon = choice.icon { Image(nsImage: icon).resizable().frame(width: 32, height: 32) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: choice.title).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: choice.app).font(.caption).foregroundColor(.secondary)
+                }
+                Spacer()
+                Image(systemName: position.map { "\($0 + 1).circle.fill" } ?? "circle")
+                    .font(.title2).foregroundColor(position == nil ? .secondary : .accentColor)
+            }
+            .padding(.horizontal, 10).frame(height: 50)
+            .background(RoundedRectangle(cornerRadius: 8)
+                .fill(selection.cursor == index ? Color.accentColor.opacity(0.12) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(position == nil && selection.indices.count == 4)
+        .help(choice.title)
+    }
+}
+
+// Keep the frontmost app active while the panel handles keyboard input.
+final class TilePickerPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func resignKey() {
+        super.resignKey()
+        if NSApp.modalWindow === self { NSApp.stopModal(withCode: .cancel) }
+    }
+}
+
+func pickTiles(_ choices: [TileChoice], on screen: NSScreen) -> [Int]? {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let selection = TileSelection(count: choices.count)
+    let area = screen.visibleFrame
+    let size = NSSize(width: min(500, area.width), height: min(110 + 50 * CGFloat(min(9, choices.count)), area.height))
+    let panel = TilePickerPanel(contentRect: NSRect(origin: .zero, size: size),
+                                styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+                                backing: .buffered, defer: false)
+    panel.titleVisibility = .hidden
+    panel.titlebarAppearsTransparent = true
+    panel.level = .floating
+    panel.hidesOnDeactivate = false
+    panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+    panel.contentView = NSHostingView(rootView: TilePickerView(choices: choices, selection: selection).ignoresSafeArea())
+    panel.setFrameOrigin(NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2))
+    let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        switch event.keyCode {
+        case 53: app.stopModal(withCode: .cancel)
+        case 36, 76:
+            if !selection.indices.isEmpty { app.stopModal(withCode: .OK) }
+        case 125: selection.cursor = min(selection.cursor + 1, choices.count - 1)
+        case 126: selection.cursor = max(selection.cursor - 1, 0)
+        case 49:
+            if !event.isARepeat { selection.toggle(selection.cursor) }
+        default:
+            guard let digit = Int(event.charactersIgnoringModifiers ?? ""), (1...9).contains(digit) else { return event }
+            if !event.isARepeat { selection.toggle(digit - 1) }
+        }
+        return nil
+    }
+    defer {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        panel.orderOut(nil)
+    }
+    panel.makeKeyAndOrderFront(nil)
+    guard app.runModal(for: panel) == .OK, !selection.indices.isEmpty else { return nil }
+    return selection.indices
+}
+
+// MARK: - Apply and restore tiling
+
 func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
                   limitedBy: (CGSize) -> Void = { _ in }) -> CGRect? {
     guard let current = windowFrame(window) else { return nil }
@@ -878,12 +1052,9 @@ func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
     return nil
 }
 
-func toggleTiling(windows: TileWindowList, screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool {
-    var windows = windows
-    let focused = windows.focused?.identity
+func restoreTilingIfNeeded(_ snapshots: inout [TileSnapshot], windows: inout TileWindowList,
+                           screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool? {
     let area = screens[screen].visibleFrame
-    var snapshots = try TileSnapshot.load(from: state)
-
     let restoration = restoreTileSnapshots(&snapshots, in: area) { record, target in
         guard let candidate = windows.window(record.identity, on: screen, screens: screens) else {
             guard let app = NSRunningApplication(processIdentifier: record.identity.pid) else { return .obsolete }
@@ -904,14 +1075,54 @@ func toggleTiling(windows: TileWindowList, screen: Int, screens: [ScreenGeometry
         }
         return !restoration.failed
     }
+    return nil
+}
+
+func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
+               state: URL, select: Bool) throws -> Bool {
+    var windows = windows
+    let focused = windows.focused?.identity
+    let screens = screenGeometries(appKitScreens)
+    var area = screens[screen].visibleFrame
+    var snapshots = try TileSnapshot.load(from: state)
+    if !select, let restored = try restoreTilingIfNeeded(&snapshots, windows: &windows, screen: screen,
+                                                         screens: screens, state: state) {
+        return restored
+    }
 
     var candidates: [TileWindow] = []
     if let focused, let first = windows.window(focused, on: screen, screens: screens) { candidates.append(first) }
     for id in windows.order where id != focused {
         if let candidate = windows.window(id, on: screen, screens: screens) { candidates.append(candidate) }
-        if candidates.count == 5 { break }
+        if !select && candidates.count == 5 { break }
     }
-    guard !candidates.isEmpty else { return false }
+    guard !candidates.isEmpty else {
+        if select {
+            showTilingNotice("当前屏幕没有可平铺的窗口，请退出全屏或切换桌面",
+                             on: displayID(appKitScreens[screen]), cache: state.deletingLastPathComponent())
+        }
+        return false
+    }
+    if select {
+        let target = appKitScreens[screen]
+        guard let display = displayID(target) else { return false }
+        guard let indices = pickTiles(candidates.map(TileChoice.init), on: target) else { return true }
+
+        // The user can close a window, change Spaces or disconnect a display while choosing.
+        let current = NSScreen.screens
+        guard let index = current.firstIndex(where: { displayID($0) == display }) else { return false }
+        let geometry = screenGeometries(current)
+        area = geometry[index].visibleFrame
+        var fresh = TileWindowList(onscreen: OnscreenTileWindow.list(), focused: nil)
+        var selected: [TileWindow] = []
+        for choice in indices {
+            let original = candidates[choice]
+            guard let window = fresh.window(original.identity, on: index, screens: geometry),
+                  window.launchedAt == original.launchedAt else { return false }
+            selected.append(window)
+        }
+        candidates = selected
+    }
 
     func restore(_ candidate: TileWindow) -> Bool {
         guard setTileFrame(candidate.element, to: candidate.frame) != nil else {
@@ -939,13 +1150,13 @@ func toggleTiling(windows: TileWindowList, screen: Int, screens: [ScreenGeometry
                    original: candidate.frame, tiled: actual)
     }
     do {
-        snapshots.append(TileSnapshot(workArea: area, windows: records))
+        saveTileRecords(records, in: area, snapshots: &snapshots)
         try JSONEncoder().encode(snapshots).write(to: state, options: .atomic)
     } catch {
         for (candidate, _) in placed.reversed() { _ = restore(candidate) }
         throw error
     }
-    if let focused { revealTiles(placed, focused: focused) }
+    revealTiles(placed, focused: focused, selected: select)
     return true
 }
 
@@ -961,10 +1172,10 @@ enum Command {
     case move(Destination)
     case toggleFullScreen
     case toggleWindowSize
-    case toggleTiling
+    case tile(select: Bool)
 }
 
-let usage = "Usage: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile]"
+let usage = "Usage: move-window-display [--background] [next|prev|1..9|fullscreen|resize|tile|tile-select]"
 var arguments = Array(CommandLine.arguments.dropFirst())
 let background = arguments.first == "--background"
 if background { arguments.removeFirst() }
@@ -978,7 +1189,7 @@ if !background && arguments.first == "--window" {
     arguments.removeFirst(3)
 } else if !background && arguments.first == "--display" {
     guard arguments.count == 3, let display = CGDirectDisplayID(arguments[1]), display != 0,
-          arguments[2] == "tile" else { writeStderr(usage); exit(2) }
+          ["tile", "tile-select"].contains(arguments[2]) else { writeStderr(usage); exit(2) }
     expectedDisplay = display
     arguments.removeFirst(2)
 }
@@ -1003,8 +1214,8 @@ case "fullscreen":
     command = .toggleFullScreen
 case "resize":
     command = .toggleWindowSize
-case "tile":
-    command = .toggleTiling
+case "tile", "tile-select":
+    command = .tile(select: arguments.first == "tile-select")
 case let value:
     guard let index = Int(value), (1...9).contains(index) else {
         writeStderr(usage)
@@ -1025,7 +1236,7 @@ guard AXIsProcessTrustedWithOptions(trustOptions) else {
 
 if background {
     let targetArguments: [String]
-    if case .toggleTiling = command {
+    if case .tile = command {
         let appKitScreens = NSScreen.screens
         let focused = focusedTileWindow()?.identity
         guard let index = currentTilingScreen(focused: focused, onscreen: OnscreenTileWindow.list(),
@@ -1065,7 +1276,9 @@ do {
     try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
     guard let descriptor = try acquireOperationLock(at: cacheDirectory.appendingPathComponent("window.lock").path) else {
         dbg("another window operation is still running; ignoring request")
-        if case .toggleTiling = command { showTilingBusy(on: expectedDisplay, cache: cacheDirectory) }
+        if case .tile = command {
+            showTilingNotice("窗口操作进行中", on: expectedDisplay, cache: cacheDirectory)
+        }
         exit(0)
     }
     operationLock = descriptor
@@ -1074,7 +1287,7 @@ do {
     exit(1)
 }
 
-if case .toggleTiling = command {
+if case .tile(let select) = command {
     let appKitScreens = NSScreen.screens
     let screens = screenGeometries(appKitScreens)
     let focused = focusedTileWindow()
@@ -1094,7 +1307,8 @@ if case .toggleTiling = command {
     let state = cacheDirectory.appendingPathComponent("window-tiling-\(display).json")
     let windows = TileWindowList(onscreen: onscreen, focused: focused)
     do {
-        if try toggleTiling(windows: windows, screen: currentIndex, screens: screens, state: state) { exit(0) }
+        if try runTiling(windows: windows, screen: currentIndex, appKitScreens: appKitScreens,
+                         state: state, select: select) { exit(0) }
         writeStderr("move-window-display: 当前显示器无法完成窗口平铺或恢复")
     } catch {
         writeStderr("move-window-display: 无法保存或读取平铺状态：\(error)")

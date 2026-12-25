@@ -478,6 +478,30 @@
             ]
         },
         {
+            "description": "Command + g to choose windows to tile on the current display (need Accessibility permission)",
+            "manipulators": [
+                {
+                    "from": {
+                        "key_code": "g",
+                        "modifiers": {
+                            "mandatory": [
+                                "command"
+                            ],
+                            "optional": [
+                                "caps_lock"
+                            ]
+                        }
+                    },
+                    "to": [
+                        {
+                            "shell_command": "\"$HOME/OneDrive/bin/move-window-display\" --background tile-select"
+                        }
+                    ],
+                    "type": "basic"
+                }
+            ]
+        },
+        {
             "description": "CAPSLOCK + n/p to move window to next/previous display, CAPSLOCK + 1/2/3 to move window to display 1/2/3 (need Accessibility permission)",
             "manipulators": [
                 {
