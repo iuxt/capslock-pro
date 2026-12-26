@@ -6,7 +6,9 @@ macOS 原生 Swift 快捷键工具。运行时通过 IOKit 把物理 CapsLock �
 
 运行时只需要 macOS 和一个 `capslock-pro` 可执行文件。窗口管理和亮度调节都已内置，后台任务也使用同一个文件。
 
-从源码构建时，在仓库根目录运行 `make`，生成 `.build/capslock-pro`。如果缺少 `make` 或 `swiftc`，先运行 `xcode-select --install`。构建完成后可直接运行，也可单独复制该文件到其他目录。
+在仓库根目录运行 `./build.sh`，即可构建并安装到 `~/OneDrive/bin/capslock-pro`。如果缺少 `make` 或 `swiftc`，先运行 `xcode-select --install`。
+
+只需构建时运行 `make`。两种方式都会生成 `.build/capslock-pro`，可直接运行。
 
 ```bash
 ./.build/capslock-pro status
