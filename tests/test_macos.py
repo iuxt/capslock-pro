@@ -51,6 +51,10 @@ class MacOSTests(unittest.TestCase):
         result = self.run_command([self.harness, "window-handoff"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_window_shortcuts_reject_overlap_and_stale_targets(self):
+        result = self.run_command([self.harness, "window-shortcuts"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_picker_agent_reuses_port_and_drops_overlapping_requests(self):
         result = self.run_command([self.harness, "picker-agent"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -76,6 +80,18 @@ class MacOSTests(unittest.TestCase):
             result = self.run_command([self.harness, "tiling-restore", Path(directory) / "tiles.json"])
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_tiling_waits_for_delayed_resize_before_saving(self):
+        result = self.run_command([self.harness, "tiling-delayed-size"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_resize_toggles_despite_minimum_window_size(self):
+        result = self.run_command([self.harness, "resize-toggle"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_tiling_discards_closed_windows_but_keeps_other_spaces(self):
+        result = self.run_command([self.harness, "tiling-closed-windows"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_tiling_uses_pointer_display_without_visible_focus(self):
         result = self.run_command([self.harness, "tiling-display"])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -93,7 +109,15 @@ class MacOSTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_keyboard(self):
-        result = self.run_command([self.keyboard])
+        result = self.run_command([self.keyboard, "core"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_newline_ignores_shift_and_other_held_modifiers(self):
+        result = self.run_command([self.keyboard, "newline-modifiers"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mapping_detects_new_conflicts_without_removing_third_party_entries(self):
+        result = self.run_command([self.keyboard, "mapping-conflicts"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_single_executable(self):
@@ -133,6 +157,18 @@ class MacOSTests(unittest.TestCase):
 
     def test_brightness_preview_and_debounce(self):
         result = self.run_command([self.brightness_harness, "debounce", self.directory / "debounce-cache"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_brightness_rechecks_external_changes_before_writing(self):
+        result = self.run_command([self.brightness_harness, "external-change", self.directory / "external-change"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_brightness_key_at_settle_deadline_defers_write(self):
+        result = self.run_command([self.brightness_harness, "settle-race", self.directory / "settle-race"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_brightness_recovers_from_missing_or_invalid_cache(self):
+        result = self.run_command([self.brightness_harness, "cache-recovery", self.directory / "cache-recovery"])
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_abandoned_brightness_request_is_not_replayed(self):

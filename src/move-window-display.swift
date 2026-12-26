@@ -115,16 +115,20 @@ func nearlyEqual(_ lhs: CGPoint, _ rhs: CGPoint, tolerance: CGFloat = 2) -> Bool
     abs(lhs.x - rhs.x) <= tolerance && abs(lhs.y - rhs.y) <= tolerance
 }
 
-/// AX 写入不是总同步完成的。命中期望值并稳定片刻后返回；应用限制尺寸时等实际值稳定。
-func waitForSize(_ element: AXUIElement, expected: CGSize, timeoutMs: Int = 300) -> CGSize? {
-    let start = Date()
+/// A delayed AX write can leave the old size unchanged for several reads. Only
+/// accept a constrained size early if it differs from the pre-write value.
+func settledSize(previous: CGSize?, expected: CGSize, timeout: TimeInterval = 0.3,
+                 now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                 wait: () -> Void = { usleep(15_000) }, read: () -> CGSize?) -> CGSize? {
+    let start = now()
     var last: CGSize?
     var stableReads = 0
 
     while true {
-        if let current = sizeValue(copyAttribute(element, kAXSizeAttribute as String)) {
-            let elapsedMs = Int(Date().timeIntervalSince(start) * 1_000)
-            if elapsedMs >= 30, nearlyEqual(current, expected) { return current }
+        let current = read()
+        let elapsed = now() - start
+        if let current {
+            if elapsed >= 0.03, nearlyEqual(current, expected) { return current }
             if let last, nearlyEqual(current, last, tolerance: 0.5) {
                 stableReads += 1
             } else {
@@ -132,10 +136,17 @@ func waitForSize(_ element: AXUIElement, expected: CGSize, timeoutMs: Int = 300)
             }
             last = current
 
-            if elapsedMs >= 60, stableReads >= 3 { return current }
+            if elapsed >= 0.06, stableReads >= 3, let previous,
+               !nearlyEqual(previous, current, tolerance: 0.5) { return current }
         }
-        if Int(Date().timeIntervalSince(start) * 1_000) >= timeoutMs { return last }
-        usleep(15_000)
+        if elapsed >= timeout { return last }
+        wait()
+    }
+}
+
+func waitForSize(_ element: AXUIElement, previous: CGSize?, expected: CGSize) -> CGSize? {
+    settledSize(previous: previous, expected: expected) {
+        sizeValue(copyAttribute(element, kAXSizeAttribute as String))
     }
 }
 
@@ -221,6 +232,21 @@ struct WindowIdentity: Codable, Hashable {
     let pid: pid_t
     let number: CGWindowID
 
+    // Include hidden and minimized windows, and those on other Spaces. If
+    // WindowServer cannot provide a complete list, keep the recovery records.
+    static func allWindows() -> Set<Self>? {
+        guard let info = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        var identities: Set<Self> = []
+        for entry in info {
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = entry[kCGWindowNumber as String] as? CGWindowID else { return nil }
+            identities.insert(Self(pid: pid, number: number))
+        }
+        return identities
+    }
+
     static func capture(_ window: AXUIElement) -> Self? {
         // AX has no public window-number attribute. Fail closed if the bridge is unavailable.
         typealias GetNumber = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -238,6 +264,57 @@ func targetWindow<T>(expected: WindowIdentity?, focused: T?, identify: (T) -> Wi
     guard let focused else { return nil }
     if let expected, identify(focused) != expected { return nil }
     return focused
+}
+
+// Capture before leaving the key-down callback. Keep AX calls short and never
+// substitute a main/first window if the focused window cannot be identified.
+func shortcutWindowIdentity() -> WindowIdentity? {
+    guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    guard AXUIElementSetMessagingTimeout(app, 0.025) == .success,
+          let window = preferredWindow(in: app, allowUnfocused: false),
+          AXUIElementSetMessagingTimeout(window, 0.025) == .success else { return nil }
+    return WindowIdentity.capture(window)
+}
+
+final class WindowShortcutDispatcher {
+    private let gate = DispatchSemaphore(value: 1)
+    private let queue: DispatchQueue
+
+    init(queue: DispatchQueue = DispatchQueue(label: "local.capslock-pro.windows", qos: .userInitiated)) {
+        self.queue = queue
+    }
+
+    // Hold the gate through worker exit. A busy window or brightness launcher must
+    // never cause another key to be replayed against a later foreground window.
+    @discardableResult
+    func submit(_ command: String, capture: () -> WindowIdentity? = shortcutWindowIdentity,
+                now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                run: @escaping ([String]) -> Void) -> Bool {
+        guard gate.wait(timeout: .now()) == .success else { return false }
+        let deadline = now() + 0.25
+        let arguments: [String]
+        if command == "tile-select" {
+            // The resident picker has its own gate and resolves a display even without focus.
+            arguments = ["window", "--background", command]
+        } else {
+            guard let id = capture() else { gate.signal(); return false }
+            arguments = ["window", "--window", String(id.pid), String(id.number), command]
+        }
+        queue.async { [gate] in
+            defer { gate.signal() }
+            guard now() <= deadline else { return }
+            run(arguments)
+        }
+        return true
+    }
+}
+
+func windowLogPath() throws -> String {
+    let directory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory.appendingPathComponent("window.log").path
 }
 
 func windowFrame(_ window: AXUIElement) -> CGRect? {
@@ -262,7 +339,7 @@ func failMove(
         setPoint(candidate, kAXPositionAttribute as String, restoreFrame.origin)
         _ = waitForPosition(candidate, expected: restoreFrame.origin)
         setSize(candidate, kAXSizeAttribute as String, restoreFrame.size)
-        _ = waitForSize(candidate, expected: restoreFrame.size)
+        _ = waitForSize(candidate, previous: nil, expected: restoreFrame.size)
         setPoint(candidate, kAXPositionAttribute as String, restoreFrame.origin)
     }
     if restoreFullScreen {
@@ -379,6 +456,42 @@ func fillsVisibleFrame(_ window: CGRect, in visibleFrame: CGRect, tolerance: CGF
 
 func movedSize(_ size: CGSize, maximized: Bool, in destination: CGRect) -> CGSize {
     maximized ? destination.size : fittedSize(size, in: destination)
+}
+
+// A minimum or maximum size can leave both requests closer to the same preset.
+// Each resize runs in a new process, so keep the last successful result per window.
+struct ResizeHistory: Codable {
+    enum Preset: CGFloat, Codable { case small = 0.5, large = 0.8 }
+
+    private struct Entry: Codable {
+        let identity: WindowIdentity
+        let launchedAt: Date
+        let area: CGRect
+        let frame: CGRect
+        let preset: Preset
+    }
+
+    private var entries: [Entry] = []
+
+    func next(for identity: WindowIdentity?, launchedAt: Date?, frame: CGRect, in area: CGRect) -> Preset {
+        if let last = entries.first(where: { $0.identity == identity }),
+           last.launchedAt == launchedAt, last.area == area,
+           nearlyEqual(last.frame.origin, frame.origin), nearlyEqual(last.frame.size, frame.size) {
+            return last.preset == .small ? .large : .small
+        }
+        func distance(to preset: Preset) -> CGFloat {
+            abs(frame.width / area.width - preset.rawValue) + abs(frame.height / area.height - preset.rawValue)
+        }
+        return distance(to: .large) <= distance(to: .small) ? .small : .large
+    }
+
+    mutating func remember(_ preset: Preset, for identity: WindowIdentity, launchedAt: Date,
+                           frame: CGRect, in area: CGRect) {
+        entries.removeAll { $0.identity == identity }
+        entries.append(Entry(identity: identity, launchedAt: launchedAt, area: area, frame: frame, preset: preset))
+        // Bound the cache without querying every window on each keystroke.
+        if entries.count > 64 { entries.removeFirst(entries.count - 64) }
+    }
 }
 
 func screenIndex(containing point: CGPoint, screens: [ScreenGeometry]) -> Int? {
@@ -632,15 +745,17 @@ enum TileRestoreResult {
 
 /// Keep windows from other Spaces until that Space is visible again.
 func restoreTileSnapshots(_ snapshots: inout [TileSnapshot], in area: CGRect,
+                          allWindows: () -> Set<WindowIdentity>? = { nil },
                           restore: (TileRecord, CGRect) -> TileRestoreResult) -> (matched: Bool, failed: Bool) {
     var matched = false
     var failed = false
+    lazy var openWindows = allWindows()
     snapshots = snapshots.compactMap { snapshot in
         let pending = snapshot.windows.filter { record in
             let target = tileRestorationFrame(record.original, previousArea: snapshot.workArea, area: area)
             switch restore(record, target) {
             case .unavailable:
-                return true
+                return openWindows?.contains(record.identity) ?? true
             case .obsolete, .skipped:
                 return false
             case .restored:
@@ -1038,10 +1153,10 @@ func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
             _ = waitForPosition(window, expected: resizeOrigin)
         }
         setSize(window, kAXSizeAttribute as String, target.size)
-        guard var size = waitForSize(window, expected: target.size) else { return nil }
+        guard var size = waitForSize(window, previous: current.size, expected: target.size) else { return nil }
         if fit, !acceptsSize(size), let correction = correctedTileSize(size, target: target.size) {
             setSize(window, kAXSizeAttribute as String, correction)
-            guard let corrected = waitForSize(window, expected: correction) else { return nil }
+            guard let corrected = waitForSize(window, previous: size, expected: correction) else { return nil }
             size = corrected
         }
         guard acceptsSize(size) else {
@@ -1066,12 +1181,24 @@ func setTileFrame(_ window: AXUIElement, to target: CGRect, fit: Bool = false,
     return nil
 }
 
+// Earlier AX writes can finish while other windows are being placed. Snapshot
+// the final frames and reject the layout if a window no longer fits its slot.
+func verifiedTileFrames<Window>(_ slots: [(Window, CGRect)],
+                                read: (Window) -> CGRect?) -> [(Window, CGRect)]? {
+    var frames: [(Window, CGRect)] = []
+    for (window, slot) in slots {
+        guard let actual = read(window), slot.insetBy(dx: -2, dy: -2).contains(actual) else { return nil }
+        frames.append((window, actual))
+    }
+    return frames
+}
+
 func restoreTilingIfNeeded(_ snapshots: inout [TileSnapshot], windows: inout TileWindowList,
                            screen: Int, screens: [ScreenGeometry], state: URL) throws -> Bool {
     guard !snapshots.isEmpty else { return false }
     let previousCount = snapshots.reduce(0) { $0 + $1.windows.count }
     let area = screens[screen].visibleFrame
-    let restoration = restoreTileSnapshots(&snapshots, in: area) { record, target in
+    let restoration = restoreTileSnapshots(&snapshots, in: area, allWindows: WindowIdentity.allWindows) { record, target in
         guard let candidate = windows.window(record.identity, on: screen, screens: screens) else {
             guard let app = NSRunningApplication(processIdentifier: record.identity.pid) else { return .obsolete }
             if let launchedAt = app.launchDate, record.launchedAt != launchedAt { return .obsolete }
@@ -1145,10 +1272,10 @@ func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
         return true
     }
 
-    guard let placed = applyTileLayout(candidates, in: area, place: { candidate, target in
+    guard let slots = applyTileLayout(candidates, in: area, place: { candidate, target in
         var minimum: CGSize?
-        if let actual = setTileFrame(candidate.element, to: target, fit: true, limitedBy: { minimum = $0 }) {
-            return .placed(actual)
+        if setTileFrame(candidate.element, to: target, fit: true, limitedBy: { minimum = $0 }) != nil {
+            return .placed(target)
         }
         if let minimum {
             writeStderr("capslock-pro window: 窗口 \(candidate.identity.number) 在分区 \(target) 实际尺寸 \(minimum)，尝试调整布局")
@@ -1158,6 +1285,10 @@ func runTiling(windows: TileWindowList, screen: Int, appKitScreens: [NSScreen],
         return .rejected
     }, restore: restore) else { return false }
 
+    guard let placed = verifiedTileFrames(slots, read: { windowFrame($0.element) }) else {
+        for (candidate, _) in slots.reversed() { _ = restore(candidate) }
+        return false
+    }
     let records = placed.map { candidate, actual in
         TileRecord(identity: candidate.identity, launchedAt: candidate.launchedAt,
                    original: candidate.frame, tiled: actual)
@@ -1383,12 +1514,9 @@ func runWindowCommand(_ args: [String]) {
             targetArguments = ["--window", String(identity.pid), String(identity.number)]
         }
         do {
-            let logDirectory = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
-            try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
             try launchInBackground(
                 arguments: ["window"] + targetArguments + arguments,
-                logPath: logDirectory.appendingPathComponent("window.log").path
+                logPath: windowLogPath()
             )
             exit(0)
         } catch {
@@ -1421,7 +1549,8 @@ func runWindowCommand(_ args: [String]) {
     defer { close(operationLock) }
 
     // 整次操作绑定同一个 AX 窗口，动画期间焦点变化不能改变操作对象。
-    guard let window = targetWindow(expected: expectedWindow, focused: focusedWindow(), identify: WindowIdentity.capture) else {
+    guard let window = targetWindow(expected: expectedWindow, focused: focusedWindow(allowUnfocused: expectedWindow == nil),
+                                    identify: WindowIdentity.capture) else {
         if expectedWindow != nil {
             dbg("target closed or focus changed before background worker started; ignoring request")
             exit(0)
@@ -1477,11 +1606,12 @@ func runWindowCommand(_ args: [String]) {
 
     if case .toggleWindowSize = command {
         let target = screens[currentIndex].visibleFrame
-        let widthRatio = initialSize.width / target.width
-        let heightRatio = initialSize.height / target.height
-        let distanceFromLarge = abs(widthRatio - 0.80) + abs(heightRatio - 0.80)
-        let distanceFromSmall = abs(widthRatio - 0.50) + abs(heightRatio - 0.50)
-        let targetRatio: CGFloat = distanceFromLarge <= distanceFromSmall ? 0.50 : 0.80
+        let historyURL = cacheDirectory.appendingPathComponent("window-resize.json")
+        var history = (try? JSONDecoder().decode(ResizeHistory.self, from: Data(contentsOf: historyURL))) ?? ResizeHistory()
+        let identity = expectedWindow ?? WindowIdentity.capture(window)
+        let launchedAt = identity.flatMap { NSRunningApplication(processIdentifier: $0.pid)?.launchDate }
+        let preset = history.next(for: identity, launchedAt: launchedAt, frame: initialFrame, in: target)
+        let targetRatio = preset.rawValue
 
         let wasFullScreen = boolValue(copyAttribute(window, "AXFullScreen")) == true
         let rollbackFrame = prepareWindowFrame(window, initial: initialFrame, fullScreen: wasFullScreen)
@@ -1521,7 +1651,7 @@ func runWindowCommand(_ args: [String]) {
                 restoreFullScreen: wasFullScreen
             )
         }
-        let actualSize = waitForSize(window, expected: desiredSize) ?? desiredSize
+        let actualSize = waitForSize(window, previous: rollbackFrame.size, expected: desiredSize) ?? desiredSize
         let centeredOrigin = mappedOrigin(
             in: target,
             size: actualSize,
@@ -1536,6 +1666,11 @@ func runWindowCommand(_ args: [String]) {
                 restoreFrame: rollbackFrame,
                 restoreFullScreen: wasFullScreen
             )
+        }
+        if let identity, let launchedAt, let actual = windowFrame(window) {
+            history.remember(preset, for: identity, launchedAt: launchedAt, frame: actual, in: target)
+            do { try JSONEncoder().encode(history).write(to: historyURL, options: .atomic) }
+            catch { writeStderr("capslock-pro window: 无法保存窗口尺寸记录：\(error)") }
         }
         dbg("resized successfully to \(actualSize)")
         exit(0)
@@ -1612,11 +1747,11 @@ func runWindowCommand(_ args: [String]) {
     var actualSize = sizeValue(copyAttribute(window, kAXSizeAttribute as String)) ?? originalSize
     if !nearlyEqual(actualSize, desiredSize) {
         if setSize(window, kAXSizeAttribute as String, desiredSize) == .success {
-            actualSize = waitForSize(window, expected: desiredSize) ?? actualSize
+            actualSize = waitForSize(window, previous: actualSize, expected: desiredSize) ?? actualSize
             // 刚跨屏时窗口管理器偶尔只接受一个维度；稳定后补写一次即可。
             if !nearlyEqual(actualSize, desiredSize),
                setSize(window, kAXSizeAttribute as String, desiredSize) == .success {
-                actualSize = waitForSize(window, expected: desiredSize) ?? actualSize
+                actualSize = waitForSize(window, previous: actualSize, expected: desiredSize) ?? actualSize
             }
             dbg("size \(desiredSize) -> \(actualSize)")
         } else {

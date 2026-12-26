@@ -312,6 +312,8 @@ func showBrightnessToast(_ brightness: Brightness?, displayID: UInt32, cache: UR
 let brightnessSettleDelay: Double = 1.0
 
 struct BrightnessAdjustmentState: Codable {
+    // A cleared cache can restart the revision counter while a DDC write is in flight.
+    var generation = UUID()
     var confirmed: Brightness?
     var target: Brightness?
     // Preserve key order at the boundaries: up, down at 100% must end at 95%.
@@ -322,6 +324,11 @@ struct BrightnessAdjustmentState: Codable {
     var failed = false
 
     var pending: Bool { revision != completedRevision }
+
+    func includes(_ snapshot: Self) -> Bool {
+        generation == snapshot.generation && completedRevision == snapshot.completedRevision
+            && revision >= snapshot.revision && directions.starts(with: snapshot.directions)
+    }
 
     mutating func rebase(on brightness: Brightness?) {
         confirmed = brightness
@@ -344,8 +351,16 @@ struct BrightnessAdjustmentPaths {
     }
 
     func load() throws -> BrightnessAdjustmentState {
-        guard FileManager.default.fileExists(atPath: state.path) else { return BrightnessAdjustmentState() }
-        return try JSONDecoder().decode(BrightnessAdjustmentState.self, from: Data(contentsOf: state))
+        let data: Data
+        do { data = try Data(contentsOf: state) }
+        catch CocoaError.fileReadNoSuchFile { return BrightnessAdjustmentState() }
+        // A missing or malformed cache must not prevent the next key starting a fresh queue.
+        guard let value = try? JSONDecoder().decode(BrightnessAdjustmentState.self, from: data),
+              value.revision < UInt64.max, value.revision >= value.completedRevision,
+              value.revision - value.completedRevision == UInt64(value.directions.count),
+              value.directions.allSatisfy({ $0 == 1 || $0 == -1 })
+        else { return BrightnessAdjustmentState() }
+        return value
     }
 
     // Callers hold gate; DDC is always outside this short critical section.
@@ -374,10 +389,14 @@ final class BrightnessWorkerLease {
         fd = handle
     }
 
-    init?(inherited handle: Int32, path: String) {
+    static func matches(_ handle: Int32, path: String) -> Bool {
         var inherited = stat(), expected = stat()
-        guard fstat(handle, &inherited) == 0, lstat(path, &expected) == 0,
-              inherited.st_dev == expected.st_dev, inherited.st_ino == expected.st_ino,
+        return fstat(handle, &inherited) == 0 && lstat(path, &expected) == 0
+            && inherited.st_dev == expected.st_dev && inherited.st_ino == expected.st_ino
+    }
+
+    init?(inherited handle: Int32, path: String) {
+        guard Self.matches(handle, path: path),
               fcntl(handle, F_SETFD, FD_CLOEXEC) == 0, flock(handle, LOCK_EX | LOCK_NB) == 0 else { return nil }
         fd = handle
     }
@@ -417,60 +436,74 @@ func applyBrightnessAdjustments(displayID: UInt32, cache: URL, lease: Brightness
                                 now: () -> Double = { ProcessInfo.processInfo.systemUptime },
                                 wait: () -> Void = { usleep(10_000) }) throws {
     let paths = BrightnessAdjustmentPaths(cache: cache, displayID: displayID)
+    let ddcPath = cache.appendingPathComponent("brightness-\(displayID).lock").path
     let owner = lease.fd
     defer { withExtendedLifetime(lease) {} }
-    var needsRead = true
+
+    // Called under gate. A replaced owner file belongs to a different worker.
+    func pendingState() throws -> BrightnessAdjustmentState? {
+        guard BrightnessWorkerLease.matches(owner, path: paths.owner) else { return nil }
+        let state = try paths.load()
+        if state.pending { return state }
+        flock(owner, LOCK_UN)
+        return nil
+    }
+
+    var needsPreview = true
     while true {
         let snapshot: BrightnessAdjustmentState
         do {
             let gate = try acquireBrightnessLock(at: paths.gate)
             defer { close(gate) }
-            snapshot = try paths.load()
-            if !snapshot.pending {
-                // Release under gate: a publisher racing shutdown will launch a new worker.
-                flock(owner, LOCK_UN)
-                return
-            }
+            guard let state = try pendingState() else { return }
+            snapshot = state
         }
-        if needsRead || snapshot.target == nil {
-            let actual: Brightness
-            do { actual = try read() }
-            catch {
-                let gate = try acquireBrightnessLock(at: paths.gate)
-                defer { close(gate) }
-                var state = try paths.load()
-                state.directions = []
-                state.rebase(on: nil)
-                state.completedRevision = state.revision
-                state.failed = true
-                try paths.save(state, displayID: displayID, cache: cache)
-                flock(owner, LOCK_UN)
-                throw error
-            }
-            let gate = try acquireBrightnessLock(at: paths.gate)
-            defer { close(gate) }
-            var state = try paths.load()
-            // Include keys pressed while the initial hardware read was in flight.
-            state.rebase(on: actual)
-            try paths.save(state, displayID: displayID, cache: cache)
-            needsRead = false
-            continue
-        }
-        guard now() - snapshot.updatedAt >= brightnessSettleDelay else { wait(); continue }
-        guard let target = snapshot.target else { continue }
-        var actual: Brightness? = target
+        let preview = needsPreview || snapshot.target == nil
+        if !preview && now() - snapshot.updatedAt < brightnessSettleDelay { wait(); continue }
+
+        // Read again at commit time: the user may have changed brightness on the monitor.
+        // Hold the DDC lock through read/modify/write, but never block input on monitor I/O.
+        var ddc: Int32?
+        defer { if let ddc { close(ddc) } }
+        var actual: Brightness?
         var failure: Error?
         do {
-            if target != snapshot.confirmed { try write(target.current) }
-        } catch {
-            failure = error
-            actual = try? read()
-            writeStderr("capslock-pro brightness: \(error)")
+            ddc = try acquireBrightnessLock(at: ddcPath)
+            actual = try read()
+        } catch { failure = error }
+        if let measured = actual {
+            let target: Brightness
+            do {
+                let gate = try acquireBrightnessLock(at: paths.gate)
+                defer { close(gate) }
+                guard var state = try pendingState() else { return }
+                guard state.includes(snapshot) else { needsPreview = true; continue }
+                let refresh = preview || state.confirmed != measured
+                state.rebase(on: measured)
+                if refresh { try paths.save(state, displayID: displayID, cache: cache) }
+                needsPreview = false
+                // Only claim a settled revision here. A key during the read postpones the write.
+                guard !preview, state.revision == snapshot.revision,
+                      now() - state.updatedAt >= brightnessSettleDelay,
+                      let value = state.target else { continue }
+                target = value
+            }
+            if target != measured {
+                do {
+                    try write(target.current)
+                    actual = target
+                } catch {
+                    failure = error
+                    actual = try? read()
+                    writeStderr("capslock-pro brightness: \(error)")
+                }
+            }
         }
         do {
             let gate = try acquireBrightnessLock(at: paths.gate)
             defer { close(gate) }
-            var state = try paths.load()
+            guard var state = try pendingState() else { return }
+            guard state.includes(snapshot) else { needsPreview = true; continue }
             state.directions.removeFirst(snapshot.directions.count)
             state.completedRevision = snapshot.revision
             // Recompute remaining keys after failures or monitor-side clamping.
@@ -614,16 +647,16 @@ func runBrightnessToast(displayID: UInt32, cache: URL) throws {
 }
 
 func runBrightnessAdjustmentWorker(displayID: UInt32, cache: URL, lease: BrightnessWorkerLease) throws {
-    var display: DDCDisplay?
-    func withDisplay<T>(_ operation: (DDCDisplay) throws -> T) throws -> T {
-        let lock = try acquireBrightnessLock(at: cache.appendingPathComponent("brightness-\(displayID).lock").path)
-        defer { close(lock) }
-        if display == nil { display = try DDCDisplay(displayID: displayID, api: DisplayAPI()) }
-        return try operation(display!)
+    var cached: DDCDisplay?
+    func display() throws -> DDCDisplay {
+        if let cached { return cached }
+        let value = try DDCDisplay(displayID: displayID, api: DisplayAPI())
+        cached = value
+        return value
     }
     try applyBrightnessAdjustments(displayID: displayID, cache: cache, lease: lease,
-                                   read: { try withDisplay { try $0.brightness() } },
-                                   write: { value in _ = try withDisplay { try $0.setBrightness(value) } })
+                                   read: { try display().brightness() },
+                                   write: { value in try display().setBrightness(value) })
 }
 
 // MARK: - Arguments

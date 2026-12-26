@@ -5,6 +5,7 @@ final class Runtime {
     private var keyboard = Keyboard()
     private var tap: CFMachPort?
     private let work = DispatchQueue(label: "local.capslock-pro.native.actions")
+    private let windows = WindowShortcutDispatcher()
     private var running = false
     private var failure: Error?
     private var secure = IsSecureEventInputEnabled()
@@ -41,19 +42,36 @@ final class Runtime {
         }
     }
 
+    private static func runChild(_ arguments: [String]) {
+        do {
+            let child = Process()
+            child.executableURL = executableURL
+            child.arguments = arguments
+            child.standardInput = FileHandle.nullDevice
+            if arguments.first == "window" {
+                let fd = open(try windowLogPath(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+                guard fd >= 0 else { throw Failure("无法打开窗口日志：\(errno)") }
+                let log = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                child.standardOutput = log
+                child.standardError = log
+            }
+            try child.run()
+            child.waitUntilExit()
+            if child.terminationStatus != 0 { writeStderr("\(arguments.joined(separator: " ")) 执行失败") }
+        } catch { writeStderr("\(error)") }
+    }
+
     private func dispatch(_ action: Action) {
+        if case let .window(command) = action {
+            windows.submit(command, run: Self.runChild)
+            return
+        }
         work.async {
-            do {
-                if action == .toggle { try toggleCapsLock(); return }
-                guard let arguments = action.backgroundArguments else { return }
-                let child = Process()
-                child.executableURL = executableURL
-                child.arguments = arguments
-                child.standardInput = FileHandle.nullDevice
-                try child.run()
-                child.waitUntilExit()
-                if child.terminationStatus != 0 { writeStderr("\(arguments.joined(separator: " ")) 执行失败") }
-            } catch { writeStderr("\(error)") }
+            if action == .toggle {
+                do { try toggleCapsLock() } catch { writeStderr("\(error)") }
+            } else if let arguments = action.backgroundArguments {
+                Self.runChild(arguments)
+            }
         }
     }
 

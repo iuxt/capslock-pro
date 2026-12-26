@@ -6,12 +6,10 @@ enum Action: Equatable {
     case arrow(Int, command: Bool = false)
     case newLine, toggle, window(String), brightness(String)
 
+    // Window shortcuts must go through WindowShortcutDispatcher to bind the target.
     var backgroundArguments: [String]? {
-        switch self {
-        case .window(let arg): return ["window", "--background", arg]
-        case .brightness(let arg): return ["brightness", "--background", arg]
-        default: return nil
-        }
+        guard case .brightness(let direction) = self else { return nil }
+        return ["brightness", "--background", direction]
     }
 }
 
@@ -116,7 +114,9 @@ func arrowEvent(_ action: Action, down: Bool, repeated: Bool, flags: CGEventFlag
     return event
 }
 
-func newLineEvents(flags: CGEventFlags) -> [CGEvent] {
+func newLineEvents(flags input: CGEventFlags) -> [CGEvent] {
+    // Keep Caps Lock state, but never extend a selection or send a modified Return.
+    let flags = input.intersection(.maskAlphaShift)
     var events = [CGEvent]()
     for down in [true, false] {
         guard let event = arrowEvent(.arrow(kVK_RightArrow, command: true), down: down,

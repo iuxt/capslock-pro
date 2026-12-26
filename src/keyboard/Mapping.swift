@@ -83,9 +83,15 @@ final class MappingSession {
         guard !targets.isEmpty else { throw Failure("未发现可用的物理键盘") }
         for device in targets {
             let current = try device.read()
-            if record.devices.contains(device.id) && current.contains(layerMap) { continue }
-            guard !current.contains(where: { $0.values.contains(caps) || $0.values.contains(f18) })
-            else { throw Failure("\(device.name) 已有 CapsLock 或 F18 映射，停止以避免冲突") }
+            // Exempt exactly one owned entry. Other mappings can change between polls.
+            let owned = record.devices.contains(device.id) ? current.firstIndex(of: layerMap) : nil
+            for index in current.indices where index != owned {
+                let values = current[index].values
+                if values.contains(caps) || values.contains(f18) {
+                    throw Failure("\(device.name) 已有 CapsLock 或 F18 映射，停止以避免冲突")
+                }
+            }
+            if owned != nil { continue }
             if record.devices.insert(device.id).inserted { try save() }
             try device.write(current + [layerMap])
             guard try device.read() == current + [layerMap] else {

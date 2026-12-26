@@ -29,7 +29,7 @@ func testKeyboard() {
         (kVK_ANSI_P, .window("prev")), (kVK_ANSI_1, .window("1")),
         (kVK_ANSI_2, .window("2")), (kVK_ANSI_3, .window("3"))
     ]
-    check(Action.window("next").backgroundArguments == ["window", "--background", "next"])
+    check(Action.window("next").backgroundArguments == nil)
     check(Action.brightness("up").backgroundArguments == ["brightness", "--background", "up"])
     check(Keyboard.bindings.count == cases.count)
     for (key, action) in cases {
@@ -96,6 +96,22 @@ func testEvents() {
     }
 }
 
+func testNewLineModifiers() {
+    // Shift+Command+Right would select the text that Return then overwrites.
+    let modifiers: [CGEventFlags] = [
+        .maskShift, .maskCommand, [.maskControl, .maskAlternate],
+        [.maskShift, .maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn, .maskAlphaShift]
+    ]
+    for held in modifiers {
+        let modified = newLineEvents(flags: held)
+        let plain = held.intersection(.maskAlphaShift)
+        let arrow = plain.union([.maskCommand, .maskNumericPad, .maskSecondaryFn])
+        check(modified.map(\.flags) == [arrow, arrow, plain, plain])
+    }
+    let select = arrowEvent(.arrow(kVK_RightArrow), down: true, repeated: false, flags: .maskShift)!
+    check(select.flags.contains(.maskShift) && !select.flags.contains(.maskCommand))
+}
+
 final class Mock {
     var maps: [Mapping] = []
     var writable = true
@@ -109,11 +125,14 @@ final class Mock {
     }
 }
 
-func testMapping() throws {
+func withMappingFile(_ test: (URL) throws -> Void) throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let url = dir.appendingPathComponent("mapping.json")
+    try test(dir.appendingPathComponent("mapping.json"))
+}
+
+func testMapping(_ url: URL) throws {
     let session = try MappingSession(url: url, boot: "one")
     let a = Mock(), b = Mock()
     let first = a.device(1), second = b.device(2)
@@ -154,7 +173,43 @@ func testMapping() throws {
     check(a.maps == [layerMap])
 }
 
-testKeyboard()
-testEvents()
-try testMapping()
-print("通过 \(count) 项检查（18 个组合键、事件转换、键位恢复）。")
+func testMappingConflicts(_ url: URL) throws {
+    let fresh = try MappingSession(url: url, boot: "one")
+    let a = Mock()
+    let first = a.device(1)
+    let other: Mapping = [srcKey: 0x700000004, dstKey: 0x700000005]
+    // The next poll must notice conflicting entries added alongside our own mapping.
+    let conflicts: [Mapping] = [
+        [srcKey: 0x700000004, dstKey: f18], [srcKey: f18, dstKey: 0x700000004],
+        [srcKey: 0x700000004, dstKey: caps], [srcKey: caps, dstKey: 0x700000004],
+        layerMap
+    ]
+    for conflict in conflicts {
+        try fresh.apply([first])
+        a.maps.insert(other, at: 0)
+        let writes = a.writes
+        try fresh.apply([first])
+        check(a.maps == [other, layerMap] && a.writes == writes)
+        a.maps.append(conflict)
+        mustFail { try fresh.apply([first]) }
+        check(a.maps == [other, layerMap, conflict] && a.writes == writes)
+        try fresh.restore([first])
+        check(a.maps == [other, conflict] && !FileManager.default.fileExists(atPath: url.path))
+        a.maps = []
+    }
+}
+
+switch CommandLine.arguments.dropFirst().first {
+case "newline-modifiers": testNewLineModifiers()
+case "mapping-conflicts": try withMappingFile(testMappingConflicts)
+case nil:
+    testNewLineModifiers()
+    try withMappingFile(testMappingConflicts)
+    fallthrough
+case "core":
+    testKeyboard()
+    testEvents()
+    try withMappingFile(testMapping)
+default: fatalError("Unknown test")
+}
+print("通过 \(count) 项键盘检查。")

@@ -23,6 +23,50 @@ case "picker-agent":
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
         precondition(calls == expected)
     }
+case "window-shortcuts":
+    let queue = DispatchQueue(label: "test.window.shortcuts")
+    let dispatcher = WindowShortcutDispatcher(queue: queue)
+    let original = WindowIdentity(pid: 123, number: 42)
+    var focus = original
+    var clock = 10.0
+    var launched: [[String]] = []
+    func submit(_ command: String) -> Bool {
+        dispatcher.submit(command, capture: { focus }, now: { clock }) { launched.append($0) }
+    }
+    // Delay the launch until after focus switches to another window of the same app.
+    queue.suspend()
+    precondition(submit("resize"))
+    precondition(!submit("next"))
+    focus = WindowIdentity(pid: 123, number: 43)
+    queue.resume()
+    queue.sync {}
+    precondition(launched == [["window", "--window", "123", "42", "resize"]])
+    precondition(targetWindow(expected: original, focused: focus, identify: { $0 }) == nil)
+
+    // An expired or unidentifiable shortcut must not launch a worker or wedge the gate.
+    queue.suspend()
+    precondition(submit("next"))
+    clock += 1
+    queue.resume()
+    queue.sync {}
+    precondition(launched.count == 1)
+    precondition(!dispatcher.submit("prev", capture: { nil }) { _ in fatalError("No focus") })
+
+    let busy = DispatchSemaphore(value: 0)
+    let finish = DispatchSemaphore(value: 0)
+    precondition(dispatcher.submit("fullscreen", capture: { focus }, now: { clock }) { args in
+        precondition(args == ["window", "--window", "123", "43", "fullscreen"])
+        busy.signal()
+        finish.wait()
+    })
+    precondition(busy.wait(timeout: .now() + 1) == .success)
+    precondition(!submit("tile-select") && !submit("next"))
+    finish.signal()
+    queue.sync {}
+    precondition(dispatcher.submit("tile-select", capture: { fatalError("Picker needs no focus") },
+                                   now: { clock }) { launched.append($0) })
+    queue.sync {}
+    precondition(launched.count == 2 && launched.last == ["window", "--background", "tile-select"])
 case "window-handoff":
     let original = WindowIdentity(pid: 123, number: 42)
     let otherWindow = WindowIdentity(pid: 123, number: 43)
@@ -62,6 +106,71 @@ case "geometry":
     assert(movedSize(CGSize(width: 2000, height: 1000), maximized: false, in: small) == CGSize(width: 1440, height: 720))
     assert(axRect(CGRect(x: 0, y: 1080, width: 1440, height: 900), primaryTop: 1080).minY == -900)
     print("geometry passed")
+case "tiling-delayed-size":
+    let original = CGRect(x: 0, y: 25, width: 600, height: 400)
+    let area = CGRect(x: 0, y: 25, width: 1400, height: 900)
+    var clock = 0.0
+    func simulate(_ updated: CGSize, after delay: TimeInterval) -> CGSize? {
+        clock = 0
+        return settledSize(previous: original.size, expected: area.size,
+                           now: { clock }, wait: { clock += 0.015 }) {
+            clock < delay ? original.size : updated
+        }
+    }
+    // The old frame fits the slot, but is still stale at the old 60 ms cutoff.
+    precondition(simulate(area.size, after: 0.2) == area.size && clock >= 0.2 && clock < 0.3)
+    let constrained = CGSize(width: 1392, height: 896)
+    precondition(simulate(constrained, after: 0.1) == constrained && clock < 0.3)
+    precondition(simulate(original.size, after: 0) == original.size && clock >= 0.3)
+
+    let slots = [(1, area)]
+    let landed = CGRect(origin: area.origin, size: constrained)
+    let verified = verifiedTileFrames(slots) { _ in landed }
+    precondition(verified?.first?.1 == landed)
+    precondition(verifiedTileFrames(slots) { _ in area.offsetBy(dx: 20, dy: 0) } == nil)
+    precondition(verifiedTileFrames(slots) { _ in nil } == nil)
+case "resize-toggle":
+    let area = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let large = area.insetBy(dx: 100, dy: 80)
+    let minimum = area.insetBy(dx: 150, dy: 120)
+    let id = WindowIdentity(pid: 42, number: 1)
+    let other = WindowIdentity(pid: 42, number: 2)
+    let launch = Date(timeIntervalSinceReferenceDate: 321.5)
+    var history = ResizeHistory()
+    precondition(history.next(for: id, launchedAt: launch, frame: large, in: area) == .small)
+    history.remember(.small, for: id, launchedAt: launch, frame: minimum, in: area)
+    history.remember(.large, for: other, launchedAt: launch, frame: minimum, in: area)
+    // Each command starts in a fresh process.
+    history = try JSONDecoder().decode(ResizeHistory.self, from: JSONEncoder().encode(history))
+    precondition(history.next(for: id, launchedAt: launch, frame: minimum, in: area) == .large)
+    precondition(history.next(for: other, launchedAt: launch, frame: minimum, in: area) == .small)
+    let moved = minimum.offsetBy(dx: 10, dy: 0)
+    precondition(history.next(for: id, launchedAt: launch, frame: moved, in: area) == .small)
+    precondition(history.next(for: id, launchedAt: launch, frame: large, in: area) == .small)
+    precondition(history.next(for: id, launchedAt: launch.addingTimeInterval(1), frame: minimum, in: area) == .small)
+    precondition(history.next(for: id, launchedAt: launch, frame: minimum, in: area.offsetBy(dx: 10, dy: 0)) == .small)
+    history.remember(.large, for: id, launchedAt: launch, frame: large, in: area)
+    precondition(history.next(for: id, launchedAt: launch, frame: large, in: area) == .small)
+case "tiling-closed-windows":
+    let area = CGRect(x: 0, y: 0, width: 1000, height: 800)
+    let windows = [1, 2, 3].map { number in
+        TileRecord(identity: WindowIdentity(pid: 42, number: CGWindowID(number)),
+                   launchedAt: Date(timeIntervalSinceReferenceDate: 123),
+                   original: area.insetBy(dx: 100, dy: 100), tiled: area)
+    }
+    var pending = [TileSnapshot(workArea: area, windows: windows)]
+    var queries = 0
+    // Same app still running, one window closed, two on another Space.
+    let result = restoreTileSnapshots(&pending, in: area, allWindows: {
+        queries += 1
+        return [windows[1].identity, windows[2].identity, WindowIdentity(pid: 43, number: 1)]
+    }) { _, _ in .unavailable }
+    precondition(queries == 1 && !result.matched && !result.failed)
+    precondition(pending.flatMap(\.windows).map(\.identity) == [windows[1].identity, windows[2].identity])
+    _ = restoreTileSnapshots(&pending, in: area, allWindows: { nil }) { _, _ in .unavailable }
+    precondition(pending.flatMap(\.windows).count == 2)
+    _ = restoreTileSnapshots(&pending, in: area, allWindows: { fatalError("Unexpected query") }) { _, _ in .restored }
+    precondition(pending.isEmpty)
 case "tiling-display":
     let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
     let above = CGRect(x: -320, y: -1080, width: 1920, height: 1080)
