@@ -23,7 +23,7 @@ struct Device {
     let write: ([Mapping]) throws -> Void
 
     var physical: Bool {
-        !isVirtual && ["SPI", "USB", "Bluetooth", "Bluetooth Low Energy", "I2C"].contains(transport)
+        !isVirtual && ["SPI", "FIFO", "USB", "Bluetooth", "Bluetooth Low Energy", "I2C"].contains(transport)
     }
 }
 

@@ -70,7 +70,7 @@ macOS 原生 Swift 快捷键工具。运行时通过 IOKit 把物理 CapsLock �
 
 ## 运行限制
 
-- 运行期间占用 F18。程序会跳过标记为虚拟的设备，仅处理 SPI、USB、蓝牙和 I2C 键盘。已有 CapsLock 或 F18 映射冲突时会停止。每两秒检查一次设备和映射，所有物理键盘断开时退出。
+- 运行期间占用 F18。程序会跳过标记为虚拟的设备，仅处理 SPI、FIFO、USB、蓝牙和 I2C 键盘。已有 CapsLock 或 F18 映射冲突时会停止。每两秒检查一次设备和映射，所有物理键盘断开时退出。
 - 安全输入期间组合键可能失效或输入原字母。多把键盘共享按键状态。
 - 运行锁和键位恢复记录位于 `~/Library/Application Support/CapsLock-Pro/Native/`，不记录输入内容。窗口和亮度缓存位于 `~/Library/Caches/CapsLock-Pro/Native/`。
 

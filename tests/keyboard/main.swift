@@ -116,8 +116,8 @@ final class Mock {
     var maps: [Mapping] = []
     var writable = true
     var writes = 0
-    func device(_ id: UInt64, isVirtual: Bool = false) -> Device {
-        Device(id: id, name: "Keyboard", transport: "USB", isVirtual: isVirtual, read: { self.maps }, write: { value in
+    func device(_ id: UInt64, transport: String = "USB", isVirtual: Bool = false) -> Device {
+        Device(id: id, name: "Keyboard", transport: transport, isVirtual: isVirtual, read: { self.maps }, write: { value in
             guard self.writable else { throw Failure("write failed") }
             self.maps = value
             self.writes += 1
@@ -135,10 +135,10 @@ func withMappingFile(_ test: (URL) throws -> Void) throws {
 func testMapping(_ url: URL) throws {
     let session = try MappingSession(url: url, boot: "one")
     let a = Mock(), b = Mock()
-    let first = a.device(1), second = b.device(2)
+    let first = a.device(1, transport: "FIFO"), second = b.device(2)
     let other: Mapping = [srcKey: 0x700000004, dstKey: 0x700000005]
     a.maps = [other]
-    let virtual = b.device(3, isVirtual: true)
+    let virtual = b.device(3, transport: "FIFO", isVirtual: true)
     mustFail { try session.apply([virtual]) }
     check(a.writes == 0 && b.writes == 0)
     try session.apply([first, virtual])
