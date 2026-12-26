@@ -1,7 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 
-final class Runtime {
+final class KeyboardRuntime {
     private var keyboard = Keyboard()
     private var tap: CFMachPort?
     private let work = DispatchQueue(label: "local.capslock-pro.native.actions")
@@ -18,7 +18,7 @@ final class Runtime {
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
             eventsOfInterest: mask, callback: { proxy, type, event, context in
-                let instance = Unmanaged<Runtime>.fromOpaque(context!).takeUnretainedValue()
+                let instance = Unmanaged<KeyboardRuntime>.fromOpaque(context!).takeUnretainedValue()
                 return instance.filter(proxy, type, event)
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else {
@@ -49,7 +49,7 @@ final class Runtime {
             child.arguments = arguments
             child.standardInput = FileHandle.nullDevice
             if arguments.first == "window" {
-                let fd = open(try windowLogPath(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+                let fd = open(try logFilePath("window.log"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
                 guard fd >= 0 else { throw Failure("无法打开窗口日志：\(errno)") }
                 let log = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 child.standardOutput = log
@@ -122,7 +122,28 @@ final class Runtime {
         defer { uninstallTap() }
         try session.apply(keyboards())
         running = true
-        print("CapsLock Pro 正在运行。按 Ctrl+C 退出并恢复键位，或在另一终端运行 \(CommandLine.arguments[0]) restore。")
+        print("""
+        CapsLock Pro 正在运行。
+
+        快捷键（按住 CapsLock 再按以下任一键）
+          输入  Esc            切换大写锁定（仅限本次按住后的首个快捷键）
+          编辑  H / J / K / L  左 / 下 / 上 / 右（配合 Shift 扩展选区）
+                U / I          跳到行首 / 行尾
+                O              跳到行尾并换行
+          窗口  F              进入或退出全屏
+                R              居中并切换窗口大小（80% / 50%）
+                G              选择窗口平铺，平铺后再按一次恢复
+          跨屏  N / P          将窗口移到下一个 / 上一个屏幕
+                1 / 2 / 3      将窗口移到第 1 / 2 / 3 个屏幕
+          亮度  F1 / F2        降低 / 提高外接屏亮度（每次 5%，部分键盘需按 Fn）
+
+        平铺选择器（松开 CapsLock，最多选 4 个窗口）
+          1–9 切换对应窗口的勾选状态，或用 ↑ / ↓ 移动光标、空格切换勾选。
+          回车确认平铺，Esc 取消。
+
+        按 Ctrl+C 退出并恢复键位，或在另一终端运行 \(CommandLine.arguments[0]) restore。
+        """)
+        fflush(stdout)
         if secure { writeStderr("安全输入已开启，快捷键可能不可用") }
         let center = NSWorkspace.shared.notificationCenter
         let sleep = center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in

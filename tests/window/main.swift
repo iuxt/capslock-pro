@@ -3,6 +3,20 @@ import AppKit
 let testArguments = Array(CommandLine.arguments.dropFirst())
 let pickerRequest = DispatchSemaphore(value: 0)
 switch testArguments[0] {
+case "window-commands":
+    precondition(WindowCommand([]) == .single(.move(.next)))
+    precondition(WindowCommand(["next"]) == .single(.move(.next)))
+    precondition(WindowCommand(["prev"]) == .single(.move(.previous)))
+    for number in 1...9 {
+        precondition(WindowCommand([String(number)]) == .single(.move(.index(number - 1))))
+    }
+    precondition(WindowCommand(["fullscreen"]) == .single(.toggleFullScreen))
+    precondition(WindowCommand(["resize"]) == .single(.toggleWindowSize))
+    precondition(WindowCommand(["tile"]) == .tile(select: false))
+    precondition(WindowCommand(["tile-select"]) == .tile(select: true))
+    for invalid in [["0"], ["10"], ["invalid"], ["next", "prev"]] {
+        precondition(WindowCommand(invalid) == nil)
+    }
 case "picker-agent":
     let name = "local.capslock-pro.test.\(UUID().uuidString)" as CFString
     precondition(!notifyPicker(name))

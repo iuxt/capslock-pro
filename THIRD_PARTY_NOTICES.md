@@ -1,6 +1,6 @@
 # Third-party notices
 
-The DDC transport selection and HDMI bridge handling in `src/display-brightness.swift`
+The DDC transport selection and HDMI bridge handling in `src/brightness/DDCDisplay.swift`
 are adapted from [waydabber/m1ddc](https://github.com/waydabber/m1ddc), commit `04d9497`.
 
 MIT License

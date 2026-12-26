@@ -1,6 +1,6 @@
 BUILD_DIR ?= .build
 SWIFTFLAGS ?= -O
-SOURCES := $(wildcard src/*.swift src/keyboard/*.swift)
+SOURCES := $(sort $(shell find src -type f -name '*.swift'))
 
 $(BUILD_DIR)/capslock-pro: $(SOURCES) THIRD_PARTY_NOTICES.md Makefile
 	mkdir -p "$(@D)"

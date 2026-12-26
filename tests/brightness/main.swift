@@ -66,7 +66,7 @@ case "toast-activity":
     adjustment.target = adjustment.confirmed
     adjustment.directions = []
     adjustment.completedRevision = adjustment.revision
-    try adjustmentPaths.save(adjustment, displayID: 42, cache: cache)
+    try adjustmentPaths.save(adjustment)
     _ = try enqueueBrightnessAdjustment(direction: 1, displayID: 42, cache: cache)
     let refreshed = try JSONDecoder().decode(BrightnessToastState.self, from: Data(contentsOf: paths.state))
     precondition(refreshed.percentage == 70)

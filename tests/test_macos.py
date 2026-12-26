@@ -22,15 +22,17 @@ class MacOSTests(unittest.TestCase):
                        cwd=ROOT, check=True)
         cls.binary = build / "capslock-pro"
 
-        def compile_tests(name, *sources):
+        def compile_tests(name):
+            sources = sorted((ROOT / "src" / name).rglob("*.swift"))
+            sources += sorted((ROOT / "src" / "shared").rglob("*.swift"))
             output = cls.directory / name
             subprocess.run(["swiftc", "-warnings-as-errors", *sources, f"tests/{name}/main.swift",
                             "-o", output], cwd=ROOT, check=True)
             return output
 
-        cls.keyboard = compile_tests("keyboard", "src/keyboard/Keyboard.swift", "src/keyboard/Mapping.swift")
-        cls.harness = compile_tests("window", "src/Process.swift", "src/move-window-display.swift")
-        cls.brightness_harness = compile_tests("brightness", "src/Process.swift", "src/display-brightness.swift")
+        cls.keyboard = compile_tests("keyboard")
+        cls.harness = compile_tests("window")
+        cls.brightness_harness = compile_tests("brightness")
 
     @classmethod
     def tearDownClass(cls):
@@ -46,6 +48,10 @@ class MacOSTests(unittest.TestCase):
                 return path.read_text()
             time.sleep(0.02)
         self.fail(f"Timed out waiting for {path}")
+
+    def test_window_command_parsing(self):
+        result = self.run_command([self.harness, "window-commands"])
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_window_handoff_rejects_focus_change(self):
         result = self.run_command([self.harness, "window-handoff"])

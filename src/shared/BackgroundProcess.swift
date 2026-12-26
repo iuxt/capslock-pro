@@ -9,6 +9,13 @@ func writeStderr(_ message: String) {
     FileHandle.standardError.write(Data((message + "\n").utf8))
 }
 
+func logFilePath(_ filename: String) throws -> String {
+    let directory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/CapsLock-Pro", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory.appendingPathComponent(filename).path
+}
+
 // Keep background operations alive when the launcher exits.
 func launchInBackground(executable: String = executableURL.path, arguments: [String],
                         logPath: String, workerFD: Int32? = nil) throws {
